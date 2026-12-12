@@ -1,0 +1,6 @@
+{
+  "name": "token-saver",
+  "owner": { "name": "mossypng" },
+  "description": "token-saver: a Claude Code mod that uses fewer tokens and shows your usage at a glance.",
+  "plugins": [{ "name": "token-saver", "source": "./" }]
+}

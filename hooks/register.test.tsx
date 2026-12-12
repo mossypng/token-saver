@@ -1,0 +1,623 @@
+import { expect, test } from 'claude-code/testing'
+
+import {
+  OPEN_ICON,
+  effortFor,
+  lowerTo,
+  classify,
+  halve,
+  halveBatch,
+  imageSize,
+  imageTokens,
+  pickModel,
+  savedBy,
+  savingsLines,
+  tally,
+  callKey,
+  isRoutableFile,
+  isRoutableTool,
+  mcpText,
+  contextWarning,
+  paceFrom,
+  throughPct,
+  isAheadOfPace,
+  paceLine,
+  paceAlert,
+  untilText,
+  tidy,
+  meterShares,
+  meterCells,
+  bandRows,
+} from './register'
+
+test('the context watch warns from 250k tokens', async () => {
+  expect(contextWarning(undefined)).toBe(undefined)
+  expect(contextWarning(249_999)).toBe(undefined)
+  expect(contextWarning(250_000)).toBe(
+    'Context is 250k tokens: a good time to write a handover and start a fresh session.',
+  )
+  expect(contextWarning(312_400)?.startsWith('Context is 312k tokens')).toBe(true)
+})
+
+async function bandAfterTurn(
+  $: Parameters<Parameters<typeof test>[1]>[0],
+  on: Parameters<Parameters<typeof test>[1]>[1],
+  tokens: number,
+  rateLimits: unknown[] = [],
+) {
+  let usageCalls = 0
+  let modelCalls = 0
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.usage', (_, e) => {
+    usageCalls++
+    // The plain call only: no breakdown, which would count tokens by API.
+    expect((e as { breakdown?: unknown }).breakdown).toBe(undefined)
+    return { value: { startedAt: 0, context: { tokens, window: 1_000_000 }, rateLimits } } as never
+  })
+  on('model.complete', () => {
+    modelCalls++
+    return { value: { isAnswered: true, text: '', usage: {} } } as never
+  })
+  on('turn.complete', () => ({ text: '' }) as never)
+  on('clock.now', () => ({ value: Date.now() }) as never)
+  on('ui.render', ($, e) => {
+    const { Text } = $.ui.resolve(e)
+    return <Text>engine row</Text>
+  })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await $.turn.complete({ turnId: 't1', reason: 'end_turn', text: '' } as never)
+  const ui = await $.ui.mount({
+    plugin: 'token-saver',
+    component: 'AbovePrompt',
+    surface: 'desktop',
+    props: { hasSurvey: false, bodyColumns: 80 },
+  } as never)
+  // The band's texts, row by row, joined into one line each from the label.
+  const texts = (await ui.findAll({ type: 'Text' })).map(t => t.text ?? '')
+  const buttons = (await ui.findAll({ type: 'Button' })).map(b => b.text ?? '')
+  // Whether the Context row itself (the Box whose text starts with its label) holds the gear button.
+  const contextBoxes = (await ui.findAll({ type: 'Box', text: 'Context' })).map(b => b.text ?? '')
+  const buttonAfterContext = contextBoxes.some(t => t.startsWith('Context') && t.includes(OPEN_ICON))
+  await ui.unmount()
+  const rowFrom = (label: string) => {
+    const i = texts.indexOf(label)
+    if (i < 0) return undefined
+    const end = texts.findIndex((t, j) => j > i && ['Week', '5-hour', 'Context'].includes(t))
+    return texts.slice(i, end < 0 ? undefined : end).join(' ')
+  }
+  return { warn: rowFrom('Context'), usage: rowFrom('Week'), fiveHour: rowFrom('5-hour'), usageCalls, modelCalls, buttons, buttonAfterContext }
+}
+
+test('with no warnings, the band is the gear button alone', async ($, on) => {
+  const quiet = await bandAfterTurn($, on, 120_000)
+  expect(quiet.buttons).toEqual([OPEN_ICON])
+  expect(quiet.warn).toBe(undefined)
+})
+
+test('with only the Context line, the gear button sits on a row above it, not beside it', async ($, on) => {
+  const r = await bandAfterTurn($, on, 260_000)
+  expect(r.buttons).toEqual([OPEN_ICON])
+  // The Context row is unchanged: the button shares no row with it.
+  expect(r.warn).toBe('Context 260k tokens · a good time to write a handover and start fresh.')
+  expect(r.buttonAfterContext).toBe(false)
+})
+
+test('past 250k the band shows the warning, with no model call', async ($, on) => {
+  const r = await bandAfterTurn($, on, 260_000)
+  expect(r.warn).toBe('Context 260k tokens · a good time to write a handover and start fresh.')
+  expect(r.usageCalls).toBe(1)
+  expect(r.modelCalls).toBe(0)
+})
+
+test('below 250k the band shows nothing', async ($, on) => {
+  const r = await bandAfterTurn($, on, 120_000)
+  expect(r.warn).toBe(undefined)
+  expect(r.modelCalls).toBe(0)
+})
+
+const BIG = Array.from({ length: 800 }, (_, i) => `Line ${i + 1}: some long text about the budget and plans.`).join('\n')
+
+function routerEngine(on: Parameters<Parameters<typeof test>[1]>[1], calls: { model: number; edits: number }) {
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('model.complete', () => {
+    calls.model++
+    return {
+      value: { isAnswered: true, text: 'Summary: a budget file.\nKey excerpts:\n- "Line 1: some long text"', usage: {} },
+    } as never
+  })
+  on('tool.call', (_, e) => {
+    if (e.tool === 'Read') {
+      return {
+        result: { type: 'text', file: { filePath: e.file_path, content: BIG, numLines: 800, startLine: 1, totalLines: 800 } },
+      } as never
+    }
+    if (e.tool === 'Edit') {
+      calls.edits++
+      return { result: {} } as never
+    }
+    return { result: { content: [{ type: 'text', text: BIG }] } } as never
+  })
+}
+
+test('the router condenses only documents, logs and data', async () => {
+  expect(isRoutableFile('C:\\logs\\server.log')).toBe(true)
+  // Notes are usually read to be edited (CLAUDE.md, CHANGELOG.md): never condensed.
+  expect(isRoutableFile('C:\\notes\\minutes.md')).toBe(false)
+  expect(isRoutableFile('todo.TXT')).toBe(false)
+  expect(isRoutableFile('export.csv')).toBe(true)
+  expect(isRoutableFile('src/app.ts')).toBe(false)
+  expect(isRoutableFile('settings.json')).toBe(false)
+  expect(callKey({ tool: 'mcp__x__y', tool_use_id: '1', b: 2, a: 1 })).toBe(callKey({ tool: 'mcp__x__y', a: 1, b: 2 }))
+  expect(mcpText({ content: [{ type: 'text', text: 'a' }, { type: 'image', data: 'x' }] })).toBe(undefined)
+  expect(mcpText({ content: [{ type: 'text', text: 'a' }, { type: 'text', text: 'b' }] })?.text).toBe('a\nb')
+})
+
+test('a big document is condensed, edits wait for an exact read', async ($, on) => {
+  const calls = { model: 0, edits: 0 }
+  routerEngine(on, calls)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  const first = (await $.tool.call({ tool: 'Read', file_path: 'C:\\notes\\budget.log' })) as { result?: { file: { content: string } } }
+  expect(calls.model).toBe(1)
+  expect(first.result?.file.content.startsWith('[token-saver: condensed notes')).toBe(true)
+
+  const blocked = await $.tool.call({ tool: 'Edit', file_path: 'c:/notes/budget.log', old_string: 'a', new_string: 'b' })
+  expect(typeof blocked.deny).toBe('string')
+  expect(calls.edits).toBe(0)
+
+  const exact = (await $.tool.call({ tool: 'Read', file_path: 'C:\\notes\\budget.log', offset: 1, limit: 2000 })) as {
+    result?: { file: { content: string } }
+  }
+  expect(exact.result?.file.content).toBe(BIG)
+  await $.tool.call({ tool: 'Edit', file_path: 'C:\\notes\\budget.log', old_string: 'a', new_string: 'b' })
+  expect(calls.edits).toBe(1)
+})
+
+test('code files are never condensed', async ($, on) => {
+  const calls = { model: 0, edits: 0 }
+  routerEngine(on, calls)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const r = (await $.tool.call({ tool: 'Read', file_path: 'src/app.ts' })) as { result?: { file: { content: string } } }
+  expect(r.result?.file.content).toBe(BIG)
+  expect(calls.model).toBe(0)
+})
+
+test('a big connector result is condensed once; the same call again comes back in full', async ($, on) => {
+  const calls = { model: 0, edits: 0 }
+  routerEngine(on, calls)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  const one = (await $.tool.call({ tool: 'mcp__drive__read_file', id: 'abc' } as never)) as {
+    result?: { content: { text: string }[] }
+  }
+  expect(one.result?.content[0].text.startsWith('[token-saver: condensed notes')).toBe(true)
+  const two = (await $.tool.call({ tool: 'mcp__drive__read_file', id: 'abc' } as never)) as {
+    result?: { content: { text: string }[] }
+  }
+  expect(two.result?.content[0].text).toBe(BIG)
+  expect(calls.model).toBe(1)
+})
+
+test('only read-only connector tools are condensed, never money or exact figures', async () => {
+  expect(isRoutableTool('mcp__drive__read_file_content')).toBe(true)
+  expect(isRoutableTool('mcp__drive__search_files')).toBe(true)
+  expect(isRoutableTool('mcp__sf__listRecentSobjectRecords')).toBe(true)
+  // Tools that change things: the "call again" advice must never repeat them.
+  expect(isRoutableTool('mcp__sf__updateSobjectRecord')).toBe(false)
+  expect(isRoutableTool('mcp__docs__update_doc')).toBe(false)
+  expect(isRoutableTool('mcp__drive__create_file')).toBe(false)
+  expect(isRoutableTool('mcp__x__delete_thing')).toBe(false)
+  // Read-only, but numbers a summary could blur.
+  expect(isRoutableTool('mcp__ib__get_account_balances')).toBe(false)
+  expect(isRoutableTool('mcp__ib__get_price_history')).toBe(false)
+  expect(isRoutableTool('mcp__sheets__get_values')).toBe(false)
+  expect(isRoutableTool('mcp__sf__soqlQuery')).toBe(false)
+  // The app's own tools and non-connector tools.
+  expect(isRoutableTool('mcp__ccd_session__list_sessions')).toBe(false)
+  expect(isRoutableTool('Read')).toBe(false)
+})
+
+test('a big result from a tool that changes things comes back in full', async ($, on) => {
+  const calls = { model: 0, edits: 0 }
+  routerEngine(on, calls)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const r = (await $.tool.call({ tool: 'mcp__sf__updateSobjectRecord', id: 'abc' } as never)) as {
+    result?: { content: { text: string }[] }
+  }
+  expect(r.result?.content[0].text).toBe(BIG)
+  expect(calls.model).toBe(0)
+})
+
+test('a result under 30,000 characters is left alone', async ($, on) => {
+  // ~20,000 characters: over the old 8,000 threshold, under the new one.
+  const MID = 'x'.repeat(20_000)
+  let model = 0
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('model.complete', () => {
+    model++
+    return { value: { isAnswered: true, text: 'notes', usage: {} } } as never
+  })
+  on('tool.call', (_, e) =>
+    e.tool === 'Read'
+      ? ({ result: { type: 'text', file: { filePath: e.file_path, content: MID, numLines: 1, startLine: 1, totalLines: 1 } } } as never)
+      : ({ result: { content: [{ type: 'text', text: MID }] } } as never),
+  )
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const f = (await $.tool.call({ tool: 'Read', file_path: 'C:\\logs\\mid.log' })) as { result?: { file: { content: string } } }
+  const c = (await $.tool.call({ tool: 'mcp__drive__read_file', id: 'm' } as never)) as { result?: { content: { text: string }[] } }
+  expect(f.result?.file.content).toBe(MID)
+  expect(c.result?.content[0].text).toBe(MID)
+  expect(model).toBe(0)
+})
+
+test('the effort optimiser lowers only simple asks, and leaves work alone', async () => {
+  expect(effortFor('What time zone is Perth in?')).toEqual({ level: 'low', reason: 'a simple question' })
+  expect(effortFor('Is cache-tax still enabled?')?.level).toBe('low')
+  // "installed" is a work word, so this one is (conservatively) left alone.
+  expect(effortFor('Is cache-tax still installed?')).toBe(undefined)
+  expect(effortFor('Thanks!')?.level).toBe('low')
+  expect(effortFor('Explain what a hook is')?.level).toBe('medium')
+  // Carry-on replies from this very session: the work is in the conversation.
+  for (const t of ['Yes, build it', 'Yes, re-test', '* Yes, test it live', 'ok', 'Move to next mod']) {
+    expect(effortFor(t)).toBe(undefined)
+  }
+  // Real work or deep thinking stays put, however short.
+  expect(effortFor('Why does the screenshot test fail?')).toBe(undefined)
+  expect(effortFor('What should I change in the deploy script?')).toBe(undefined)
+  expect(effortFor('Can you review these mods and recommend which to install?')).toBe(undefined)
+  // Slash commands, attachments, and long messages are left alone.
+  expect(effortFor('/savings')).toBe(undefined)
+  expect(effortFor('What is this?', true)).toBe(undefined)
+  expect(effortFor('What is ' + 'x '.repeat(200) + '?')).toBe(undefined)
+  expect(effortFor('Tell me a story')).toBe(undefined)
+})
+
+test('effort is only ever lowered', async () => {
+  expect(lowerTo('high', 'low')).toBe('low')
+  expect(lowerTo('max', 'medium')).toBe('medium')
+  expect(lowerTo('medium', 'medium')).toBe(undefined)
+  expect(lowerTo('low', 'medium')).toBe(undefined)
+  expect(lowerTo(undefined, 'low')).toBe(undefined)
+  expect(lowerTo(8000, 'low')).toBe(undefined)
+})
+
+test('a simple question runs at low effort on every step; a task does not', async ($, on) => {
+  const sent: unknown[] = []
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.step', async function* (_, e) {
+    sent.push(e.effort)
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn' } as never
+  })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  await $.turn.start({ text: 'What day is it today?', turnId: 't1' } as never)
+  for await (const _ of $.turn.step({ turnId: 't1', index: 0, model: 'opus', effort: 'high', messageCount: 1 } as never)) {}
+  for await (const _ of $.turn.step({ turnId: 't1', index: 1, model: 'opus', effort: 'high', messageCount: 3 } as never)) {}
+
+  await $.turn.start({ text: 'Yes, build it', turnId: 't2' } as never)
+  for await (const _ of $.turn.step({ turnId: 't2', index: 0, model: 'opus', effort: 'high', messageCount: 5 } as never)) {}
+
+  expect(sent).toEqual(['low', 'low', 'high'])
+})
+
+const SPAWN = { description: 'Task', subagentType: 'general-purpose', parentModel: 'claude-opus-5-5' }
+
+test('the selector sorts helper tasks by risk and kind', async () => {
+  expect(classify('Read README.md and summarise what the project does.', 'Summarise readme')).toBe('haiku')
+  expect(classify('Find every file that mentions invoices.', 'Find files')).toBe('keep')
+  expect(classify('Implement the date parser and add tests.', 'Build parser')).toBe('sonnet')
+  expect(classify('Security-review the source of this plugin.', 'Audit plugin')).toBe('keep')
+  expect(classify('Read the logs and fix the failing step.', 'Fix step')).toBe('sonnet')
+  expect(classify('Deploy the worker to production.', 'Deploy')).toBe('keep')
+  expect(classify('Summarise this. ' + 'x'.repeat(7000), 'Long')).toBe('keep')
+})
+
+test('file names and web addresses do not sway the selector', async () => {
+  // The first live test: "CHANGELOG" matched "change" and sent this to Sonnet.
+  const live =
+    'Read the file C:\\Users\\me\\.claude\\dev-mods\\x\\token-saver\\CHANGELOG.md and list the version numbers it mentions, one per line.'
+  expect(classify(live, 'List changelog versions')).toBe('haiku')
+  expect(classify('Fetch https://example.com/deploy/security and summarise it.', 'Summarise page')).toBe('haiku')
+  expect(classify('Read security-notes.md and summarise it.', 'Summarise notes')).toBe('haiku')
+  // Real words outside paths still count.
+  expect(classify('Read config.json and change the port.', 'Change port')).toBe('sonnet')
+  expect(classify('Read deploy.md, then deploy the site.', 'Deploy site')).toBe('keep')
+})
+
+test('the selector never moves a helper up, and leaves cheap agent types alone', async () => {
+  expect(pickModel({ ...SPAWN, prompt: 'Read notes.md and list the dates.' })).toBe('haiku')
+  expect(pickModel({ ...SPAWN, prompt: 'Write a script that renames photos.' })).toBe('sonnet')
+  expect(pickModel({ ...SPAWN, prompt: 'Plan the refactor of the app.' })).toBe(undefined)
+  // On a Sonnet session, a standard task stays; a simple one still drops to Haiku.
+  expect(pickModel({ ...SPAWN, parentModel: 'claude-sonnet-5-5', prompt: 'Write a script.' })).toBe(undefined)
+  expect(pickModel({ ...SPAWN, parentModel: 'claude-sonnet-5-5', prompt: 'Read a.md.' })).toBe('haiku')
+  // On a Haiku session nothing changes.
+  expect(pickModel({ ...SPAWN, parentModel: 'claude-haiku-5-5', prompt: 'Read a.md.' })).toBe(undefined)
+  // Explore may already run on something cheap: never raised to Sonnet.
+  expect(pickModel({ ...SPAWN, subagentType: 'Explore', prompt: 'Write a script.' })).toBe(undefined)
+  expect(pickModel({ ...SPAWN, subagentType: 'Plan', prompt: 'Read a.md.' })).toBe(undefined)
+})
+
+test('a spawn gets its model, and one with a model or a fork is left alone', async ($, on) => {
+  const seen: (string | undefined)[] = []
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('agent.spawn', (_, e) => {
+    seen.push(e.model)
+    return { model: e.model ?? 'inherit', agentId: 'a1' }
+  })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  await $.agent.spawn({ prompt: 'Read README.md and summarise it.' })
+  await $.agent.spawn({ prompt: 'Read README.md and summarise it.', model: 'opus' })
+  await $.agent.spawn({ prompt: 'Write a backup script.' })
+  expect(seen).toEqual(['haiku', 'opus', 'sonnet'])
+})
+
+test('/savings lists helpers moved by model', async () => {
+  const lines = savingsLines('This session', {
+    subagents: { count: 3, tokens: 0, estimated: 0, byModel: { haiku: 2, sonnet: 1 } },
+  })
+  expect(lines[1]).toBe('  Subagent model selector: 3 helpers moved to cheaper models (2 to Haiku, 1 to Sonnet)')
+})
+
+const PANE = {
+  plugin: 'token-saver',
+  component: 'Pane',
+  requestId: 'token-saver',
+  props: {
+    title: 'Token saver',
+    isFocused: false,
+    bodyColumns: 50,
+    placement: 'dock',
+    scroll: { offset: 0, bodyRows: 20 },
+    view: {},
+  },
+} as const
+
+// A 1x1 PNG header is enough for the size reader; this one says 800 x 450.
+function pngHeader(w: number, h: number): string {
+  const bytes = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]
+  const be = (n: number) => [(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255]
+  const all = [...bytes, ...be(w), ...be(h), 8, 2, 0, 0]
+  const B = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+  let out = ''
+  for (let i = 0; i < all.length; i += 3) {
+    const [a, b = 0, c = 0] = all.slice(i, i + 3)
+    const n = (a << 16) | (b << 8) | c
+    out += B[(n >> 18) & 63] + B[(n >> 12) & 63] + B[(n >> 6) & 63] + B[n & 63]
+  }
+  return out
+}
+
+test('a screenshot without a scale is halved; one with a scale is left alone', async () => {
+  expect(halve({ action: 'screenshot' }).input.scale).toBe(0.5)
+  // A zoom is for fine detail: left at full size.
+  expect(halve({ action: 'zoom', region: [0, 0, 10, 10] }).input.scale).toBe(undefined)
+  expect(halve({ action: 'zoom', region: [0, 0, 10, 10] }).count).toBe(0)
+  expect(halve({ action: 'screenshot', scale: 1 }).input.scale).toBe(1)
+  expect(halve({ action: 'left_click', coordinate: [1, 2] }).count).toBe(0)
+})
+
+test('screenshots inside a browser batch are halved', async () => {
+  const { actions, count } = halveBatch([
+    { name: 'navigate', input: { url: 'https://example.com' } },
+    { name: 'computer', input: { action: 'screenshot' } },
+    { name: 'computer', input: { action: 'left_click', coordinate: [1, 2] } },
+  ])
+  expect(count).toBe(1)
+  expect((actions as { input: { scale?: number } }[])[1].input.scale).toBe(0.5)
+  expect((actions as { input: { scale?: number } }[])[2].input.scale).toBe(undefined)
+})
+
+test('in a batch, only the screenshots this mod halved are counted', async () => {
+  const { halved } = halveBatch([
+    { name: 'computer', input: { action: 'screenshot', scale: 1 } },
+    { name: 'computer', input: { action: 'scroll', coordinate: [1, 2] } },
+    { name: 'computer', input: { action: 'screenshot' } },
+  ])
+  expect(halved).toEqual([false, true])
+  // A zoom keeps its place in the pairing but is never halved.
+  expect(halveBatch([
+    { name: 'computer', input: { action: 'zoom', region: [0, 0, 10, 10] } },
+    { name: 'computer', input: { action: 'screenshot' } },
+  ]).halved).toEqual([false, true])
+  const counted = tally([pngHeader(800, 600), pngHeader(400, 300)], halved)
+  expect(counted.length).toBe(1)
+  expect(counted[0]).toEqual({ tokens: 480, isEstimate: false })
+  // Images that can't be paired fall back to one estimate per halved shot.
+  expect(tally([], halved)).toEqual([{ tokens: 900, isEstimate: true }])
+})
+
+test('image size and savings are read from a PNG', async () => {
+  const b64 = pngHeader(800, 450)
+  expect(imageSize(b64)).toEqual({ w: 800, h: 450 })
+  expect(imageTokens(800, 450)).toBe(480)
+  const s = savedBy(b64)
+  expect(s.isEstimate).toBe(false)
+  expect(s.tokens > 1000).toBe(true)
+  expect(savedBy('not-an-image').isEstimate).toBe(true)
+})
+
+test('the browser tool call gets scale 0.5 and the saving is counted', async ($, on) => {
+  let seenScale: unknown
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('tool.call', (_, e) => {
+    seenScale = (e as unknown as { scale?: number }).scale
+    return { result: { content: [{ type: 'image', data: pngHeader(800, 450), mimeType: 'image/png' }] } }
+  })
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__Claude_Browser__computer', action: 'screenshot' } as never)
+  expect(seenScale).toBe(0.5)
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const line = await ui.find({ type: 'Text', text: /This session: about/ })
+  expect(line !== undefined).toBe(true)
+  await ui.unmount()
+})
+
+test('the pane shows the switch, on every surface', async ($, on) => {
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect((await ui.find({ type: 'Text', text: /Half-size browser/ }))?.text).toBe('Half-size browser screenshots')
+    await ui.unmount()
+  }
+})
+
+// ---------- 0.7.0: usage pacer, early context mark, Bash tidier ----------
+
+const H = 3600_000
+const NOW = Date.parse('2026-12-12T00:00:00Z')
+const iso = (ms: number) => new Date(ms).toISOString()
+
+test('the context mark drops to 150k only when the week is ahead of pace', async () => {
+  expect(contextWarning(160_000)).toBe(undefined)
+  expect(contextWarning(160_000, true)?.includes('ahead of pace')).toBe(true)
+  expect(contextWarning(149_999, true)).toBe(undefined)
+  expect(contextWarning(260_000, true)).toBe(
+    'Context is 260k tokens: a good time to write a handover and start a fresh session.',
+  )
+})
+
+test('the pacer reads the 5-hour and weekly windows', async () => {
+  expect(paceFrom([])).toBe(null)
+  expect(paceFrom([{ kind: 'spend_limit', percentUsed: 5 }])).toBe(null)
+  const p = paceFrom([
+    { kind: 'five_hour', percentUsed: 30, resetsAt: iso(NOW + 2 * H + 10 * 60_000) },
+    { kind: 'seven_day', percentUsed: 62, resetsAt: iso(NOW + 92.4 * H) },
+  ])
+  // 92.4h of 168h left: 45% through the week.
+  expect(throughPct(p?.week?.resetsAt, 'seven_day', NOW)).toBe(45)
+  expect(isAheadOfPace(p, NOW)).toBe(true)
+  expect(paceLine(p, NOW)).toBe('Week 62% used, 45% through (ahead of pace) · 5-hour 30% used, resets in 2h 10m')
+  expect(paceAlert(p, NOW)?.startsWith('Usage: Week 62%')).toBe(true)
+})
+
+test('the pacer stays quiet on pace, and speaks for a nearly spent 5-hour window', async () => {
+  const onPace = { week: { pct: 40, resetsAt: iso(NOW + 92.4 * H) }, fiveHour: { pct: 20 } }
+  expect(isAheadOfPace(onPace, NOW)).toBe(false)
+  expect(paceAlert(onPace, NOW)).toBe(undefined)
+  expect(paceLine(onPace, NOW)).toBe('Week 40% used, 45% through (on pace) · 5-hour 20% used')
+  const hot = { ...onPace, fiveHour: { pct: 80, resetsAt: iso(NOW + 25 * 60_000) } }
+  expect(paceAlert(hot, NOW)).toBe('Usage: Week 40% used, 45% through (on pace) · 5-hour 80% used, resets in 25m')
+  // No reset time: no verdict, never "ahead".
+  expect(isAheadOfPace({ week: { pct: 90 } }, NOW)).toBe(false)
+  expect(untilText(iso(NOW + 3 * 24 * H + 4 * H), NOW)).toBe('3d 4h')
+  expect(untilText(undefined, NOW)).toBe(undefined)
+})
+
+test('the band shows the pacer and the early context warning together', async ($, on) => {
+  const now = Date.now()
+  const r = await bandAfterTurn($, on, 180_000, [
+    { kind: 'seven_day', percentUsed: 80, resetsAt: new Date(now + 84 * H).toISOString() },
+    { kind: 'five_hour', percentUsed: 10, resetsAt: new Date(now + 4 * H).toISOString() },
+  ])
+  expect(r.usage).toBe('Week 80% used · 50% of week gone · ahead of pace')
+  expect(r.fiveHour?.startsWith('5-hour 10% used · resets in 4h')).toBe(true)
+  expect(r.warn).toBe(
+    'Context 180k tokens · next task unrelated? /clear or start fresh; otherwise write a handover first.',
+  )
+  expect(r.usageCalls).toBe(1)
+  expect(r.modelCalls).toBe(0)
+})
+
+test('on pace, 180k shows no warning, but the Week line still shows, in grey, with the gear', async ($, on) => {
+  const now = Date.now()
+  const r = await bandAfterTurn($, on, 180_000, [
+    { kind: 'seven_day', percentUsed: 20, resetsAt: new Date(now + 84 * H).toISOString() },
+  ])
+  expect(r.usage).toBe('Week 20% used · 50% of week gone · on pace')
+  expect(r.warn).toBe(undefined)
+  expect(r.buttons).toEqual([OPEN_ICON])
+})
+
+test('tidy drops colour codes, progress redraws, npm notices and repeats, and nothing else', async () => {
+  expect(tidy('\x1b[32m(pass)\x1b[0m one\r\n\x1b[1mdone\x1b[22m')).toBe('(pass) one\ndone')
+  expect(tidy('Downloading 10%\rDownloading 55%\rDownloading 100%\nok')).toBe('Downloading 100%\nok')
+  expect(tidy('added 3 packages\nnpm notice New major version of npm available!\nnpm notice Run npm i -g npm')).toBe(
+    'added 3 packages',
+  )
+  expect(tidy(['a', 'b', 'b', 'b', 'b', 'b', 'c'].join('\n'))).toBe(
+    'a\nb\n[token-saver: the line above repeated 4 more times]\nc',
+  )
+  // Three in a row are kept as they are; blank lines are never folded.
+  expect(tidy('x\nx\nx')).toBe('x\nx\nx')
+  expect(tidy('\n\n\n\n\nend')).toBe('\n\n\n\n\nend')
+  // Errors pass through word for word.
+  const err = 'Error: Cannot find module "./x"\n    at load (a.js:1:2)\n    at run (b.js:3:4)'
+  expect(tidy(err)).toBe(err)
+  expect(tidy('')).toBe('')
+})
+
+test('noisy Bash output is tidied; small or clean output is left exactly', async ($, on) => {
+  const noisy = Array.from({ length: 200 }, () => '\x1b[33mwarn\x1b[0m: retrying').join('\n') + '\nFAIL src/a.test.ts'
+  let out = noisy
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('tool.call', () => ({ result: { stdout: out, stderr: '', interrupted: false } }) as never)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  const r = (await $.tool.call({ tool: 'Bash', command: 'npm test' } as never)) as { result?: { stdout: string } }
+  expect(r.result?.stdout).toBe('warn: retrying\n[token-saver: the line above repeated 199 more times]\nFAIL src/a.test.ts')
+
+  out = 'hello\x1b[0m'
+  const small = (await $.tool.call({ tool: 'Bash', command: 'echo hi' } as never)) as { result?: { stdout: string } }
+  expect(small.result?.stdout).toBe('hello\x1b[0m')
+})
+
+// ---------- 0.9.1: half-height bar meters, no pace line ----------
+
+test('a meter splits its track into fill, fill past pace, and empty', async () => {
+  expect(meterShares({ pct: 0, fill: 'plain', over: 'plain' })).toEqual({ fill: 0, over: 0, empty: 100 })
+  expect(meterShares({ pct: 42, fill: 'plain', over: 'plain' })).toEqual({ fill: 42, over: 0, empty: 58 })
+  // Ahead of pace: use past the pace is its own share.
+  expect(meterShares({ pct: 90, pace: 81, fill: 'plain', over: 'warn' })).toEqual({ fill: 81, over: 9, empty: 10 })
+  // Under pace: no share past it.
+  expect(meterShares({ pct: 30, pace: 60, fill: 'plain', over: 'warn' })).toEqual({ fill: 30, over: 0, empty: 70 })
+  // Out-of-range readings stay inside the track.
+  expect(meterShares({ pct: 120, fill: 'plain', over: 'plain' })).toEqual({ fill: 100, over: 0, empty: 0 })
+})
+
+test('the meter uses the spare width, within 12 to 32 cells', async () => {
+  expect(meterCells(undefined)).toBe(12)
+  expect(meterCells(50)).toBe(12)
+  expect(meterCells(82)).toBe(20)
+  expect(meterCells(200)).toBe(32)
+})
+
+test('the band puts warning colour only on what needs attention', async () => {
+  const ahead = {
+    week: { pct: 62, resetsAt: iso(NOW + 92.4 * H) },
+    fiveHour: { pct: 30, resetsAt: iso(NOW + 2 * H + 10 * 60_000) },
+  }
+  const rows = bandRows(ahead, 160_000, NOW)
+  expect(rows.map(r => r.label)).toEqual(['Week', '5-hour', 'Context'])
+  // The week's use past an even pace (45% through) is yellow; the 5-hour bar is not.
+  expect(rows[0].bar).toEqual({ pct: 62, pace: 45, fill: 'plain', over: 'warn' })
+  expect(rows[1].bar).toEqual({ pct: 30, fill: 'plain', over: 'plain' })
+  // Context has no meter, so its line runs the full width.
+  expect(rows[2].bar).toBe(undefined)
+  const warned = rows.flatMap(r => r.parts).filter(x => x.tone === 'warn').map(x => x.text)
+  expect(warned).toEqual(['ahead of pace', '160k tokens'])
+  // A 5-hour window at 75% or more: its fill and number turn yellow.
+  const hot = bandRows({ fiveHour: { pct: 80, resetsAt: iso(NOW + 25 * 60_000) } }, null, NOW)
+  expect(hot[0].bar).toEqual({ pct: 80, fill: 'warn', over: 'warn' })
+  // On pace and a small context: the Week line still shows, with no yellow anywhere.
+  const calm = bandRows({ week: { pct: 40, resetsAt: iso(NOW + 92.4 * H) } }, 100_000, NOW)
+  expect(calm.map(r => r.label)).toEqual(['Week'])
+  expect(calm[0].bar).toEqual({ pct: 40, fill: 'plain', over: 'plain' })
+  expect(calm.flatMap(r => r.parts).filter(x => x.tone === 'warn')).toEqual([])
+  // No reading yet: no rows (the band is then the gear alone).
+  expect(bandRows(null, null, NOW)).toEqual([])
+})

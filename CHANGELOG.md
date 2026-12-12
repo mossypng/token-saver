@@ -1,0 +1,123 @@
+# token-saver changelog
+
+## 0.11.1 (12/12/2026)
+Prepared for sharing on GitHub (mossypng/token-saver). No change to how the mod works.
+- plugin.json: author is now the GitHub name, the description no longer names a person, and the licence is MIT. Why: the repository is public.
+- A test's file path no longer holds a Windows user name, and a changelog entry no longer names another project.
+- New: README.md (what each saver does, how to install), LICENSE (MIT), and `.claude-plugin/marketplace.json`, so the mod installs with one line from GitHub.
+- The module's header comment no longer names an old version (0.7.0).
+
+## 0.11.0 (12/12/2026)
+- Band: the Week and 5-hour lines show at all times once there is a usage reading, not only when the week is ahead of pace or the 5-hour window is nearly spent. Colouring and pacing rules are unchanged: on pace, everything is grey. Why: to see usage at a glance without waiting for a warning. The pacer switch still turns them off.
+- Band: the gear button is centred vertically beside the Week and 5-hour lines, instead of sitting on the Week line. It is still a normal-sized button: the band refuses buttons that hold a box (the engine's rule), so it cannot be stretched to the height of both lines. Context still runs full width underneath, and the gear still gets its own row above Context when Context is the only line.
+- Tests: "on pace" tests now expect the Week line, in grey, with the gear. 36 in all.
+
+## 0.10.0 (12/12/2026)
+A gear button (⚙) on the band opens the switchboard pane, and the pane now holds everything /savings showed.
+- Band: a gear button at the right end of the first meter row (Week, or 5-hour). Why: typing /switchboard each time was annoying. An icon rather than the words "Token Saver", so it is small and square.
+- Band: the button never shares the Context line. When Context is the only warning, the button sits on a slim row of its own above it. Why: the Context line runs the full width and would wrap with a button beside it.
+- Band: always shown now. With no warnings it is one slim row holding only the button, so the pane is always one click away.
+- Pane: adds the "All sessions" totals and the note that figures are estimates, so it shows everything /savings printed.
+- /savings now opens the pane instead of printing text in the chat. /switchboard still works.
+- Pane: if saved totals cannot be read, it still draws, with the totals shown as nothing saved yet.
+- Tests: two new band tests check the button: alone with no warnings, and on its own row above a lone Context line. 36 in all.
+
+## 0.9.2 (12/12/2026)
+- Band: the `·` separators are always grey. Before, a separator took the colour of the text after it, so the one before "ahead of pace" was yellow. Why: yellow should land on the words that need attention, nothing else.
+
+## 0.9.1 (12/12/2026)
+Fixes the band, which 0.9.0 broke in the desktop app.
+- Why it broke: 0.9.0 built its meters from text characters (`█`, `░`, `│`). The desktop app's font draws those wider than the layout allowed, so meters wrapped onto a second line, the `░` track drew as a coloured speckle, and the fill was bright white.
+- Meters are now bars of Boxes (solid shapes), as the mod docs advise for usage against a limit. They draw at the same width on every surface and cannot wrap. Each is a half-height bar: a dark graphite track (`#3A3D42`, its end is 100%) holding a grey fill (`#9AA0A6`, current use). The style was chosen from three previews (A theme colours, B graphite, C graphite half-height): C.
+- The pace line is removed: "ahead of pace" already says it, and the line looked odd. On the Week meter, use past an even pace is still yellow while the week is ahead of pace. The 5-hour meter turns yellow only from 75%.
+- Context has its own full-width line under the meters, with shorter wording so it fits on one line: "next task unrelated? /clear or start fresh; otherwise write a handover first."
+- A little space between rows; the meter is 12 to 32 cells wide (was 40 at most).
+- Tests: the meter tests are rewritten for the bar's shares; the band tests are updated. 34 in all.
+
+## 0.9.0 (12/12/2026)
+The band's meters now show three things at a glance: maximum, current use and an even pace.
+- Maximum: the meter is always drawn full length as a faint track (`░`), and its end is 100%. The dots are gone. Why: the empty space used to look like gaps, so the pace line read as the end of the meter.
+- Current use: a solid fill (`█`), brighter than the track.
+- Even pace: a thin bright line (`│`) where use would be if spread evenly over the window. It sits between cells, so it no longer takes a cell's place. The 5-hour meter has one too.
+- On the Week meter, use past the pace line turns yellow when the week is ahead of pace, so the yellow length shows how far ahead you are. The 5-hour meter still turns yellow only from 75%: being ahead of a 5-hour pace isn't a warning by itself.
+- The meter uses the band's spare width: from 12 cells up to 40, depending on how wide the band is.
+- Tests: the meter tests are rewritten for the track, fill and pace line, and a new test covers the width. 34 in all.
+
+## 0.8.1 (12/12/2026)
+- Band: each meter now sits in a fixed-width column, so the percentages line up however full the meter is. The Context row keeps the same empty column, so its token count lines up too. Why: the desktop app's font draws a full cell wider than a dot, so a fuller meter pushed its number further right.
+
+## 0.8.0 (12/12/2026)
+A clearer band above the prompt. Same rules for when it shows; only its look changes. It is still drawn by the app alone: no AI calls, nothing added to Claude's context.
+- New layout: one row per item (Week, 5-hour, Context). Each row has a dim label, a 12-cell meter, the number in bold, and then grey details. Before, it was two long wrapped sentences, all in yellow.
+- The Week meter marks an even pace with `│`. If the bar runs past it, you're using the week faster than time is passing.
+- Warning yellow goes only on what needs attention: "ahead of pace", an over-pace meter, a 5-hour window at 75% or more, and the context size. Everything else stays neutral ("one colour, one meaning"; label, value, grey details).
+- Shorter wording: "80% of week gone" instead of "80% through"; context advice cut to one short line.
+- The switchboard pane and `/savings` keep their existing text.
+- Tests: band tests updated for the new rows; 2 new (the meter, and where yellow is used). 0.7.0 is backed up to ~/.claude/mod-backups/token-saver-0.7.0.
+
+## 0.7.0 (12/12/2026)
+Three additions aimed at running out of usage less often, without changing how Claude works on code. Each was checked against Claude Code's mod API and the official docs first. All three use no AI calls and add no text to Claude's context.
+- New: usage pacer (switch "Usage pacer", on by default). Reads the 5-hour and weekly usage windows Claude Code already reports after each reply, and when a window moves between replies (the engine pushes these; nothing is polled). The switchboard and `/savings` show a line such as "Week 62% used, 45% through (ahead of pace) · 5-hour 30% used, resets in 2h 10m". A warning shows above the prompt only when the week is 5 or more points ahead of the clock, or the 5-hour window passes 75%. Why: you could only see the drain once you ran out.
+- New: Bash output tidier (switch "Bash output tidier", on by default). Before command output reaches Claude, it removes terminal colour codes, keeps only the last redraw of a progress bar, drops "npm notice" lines, and folds 4 or more identical lines in a row into one line plus a count. Every other line, errors and failing tests included, passes through word for word; nothing is cut by length. It acts only when it saves 200 characters or more. Why: build, install and test output often carries this noise, and the docs recommend pre-processing output with hooks. The docs' own example (keep the last 100 lines) was rejected because it can hide the real error.
+- Context watch: when the week is ahead of pace, the warning comes at 150k tokens instead of 250k, and suggests /clear or a fresh session if the next task is unrelated, or a handover first if not. On pace, nothing changes.
+- `/savings` counts the Bash tidier's savings, estimated at 4 characters a token.
+- Tests: 7 new (pacer readings and wording, quiet on pace, the early mark, the band with both lines, tidy rules, the Bash hook end to end). 31 in all, all passing.
+
+## 0.6.0 (12/12/2026)
+Changes from an independent security review of 0.5.0. That review found nothing malicious and no data sent anywhere but Anthropic; these changes make the input router safer and cheaper.
+- Input router: connector results are condensed only from read-only tools. A tool's own name has to start with a read word (get, read, list, search, query, find, fetch, download, describe, view, lookup). Why: the notes tell Claude to "make the same call again" for the full result, and for a tool that changes things (such as a Salesforce update or a Google Docs edit) that would have repeated the change.
+- Input router: results about money or exact figures are never condensed, even from read-only tools (names with account, balance, position, portfolio, order, trade, price, payment, invoice, transaction, value, soql, spreadsheet or ledger). Why: a summary could drop or blur a number.
+- Input router: `.md`, `.markdown` and `.txt` files are never condensed. Why: they are usually read to be edited (CLAUDE.md, CHANGELOG.md), and condensing them forced a second, full read, so they cost more tokens, not fewer.
+- Input router: the threshold rises from 8,000 to 30,000 characters (about 7,500 tokens). Why: below that, the notes saved only about 1,000 tokens each, not worth Haiku's call and the delay on every read.
+- Half-size screenshots: zooms are no longer halved; only plain screenshots are. Why: a zoom is taken to read fine detail, and halving it defeated its purpose.
+- Tests: new tests for the read-only and exact-figures rules, a tool that changes things, the new threshold, and zooms. Existing tests updated to match.
+
+## 0.5.0 (11/12/2026)
+- New: context watch (switch "Context watch", on by default). After each reply in the main conversation it reads the conversation's size from Claude Code's own status-line figures; once that passes 250,000 tokens, a warning line shows above the prompt: "Context is …k tokens: a good time to write a handover and start a fresh session."
+- Costs nothing: it uses only the plain size reading, which Claude Code documents as free (no AI model call, no token-count request). Two tests check that no model call is made.
+- It only warns. Writing the handover is left to the project setup kit's `handover` entry in `project-log/`, and starting a fresh session is your call.
+- Replaces the planned Handoff mod, which would have duplicated the kit's handover.
+
+## 0.4.0 (11/12/2026)
+- New: input router (switch "Input router", on by default). When Claude reads a document, log or data file, or a connector (Google Drive, Docs and so on) returns text, over about 2,000 tokens (8,000 characters), Haiku condenses it into notes: a short summary, exact quotes of the parts that bear on your latest message, and a one-line list of what else is in it. Claude gets the notes instead of the whole text.
+- Every set of notes starts with a header saying it is condensed, how big the original was, and how to get the exact text.
+- Safety nets:
+  - Edit guard: an Edit or Write to a file Claude has seen only as notes is refused until Claude reads its exact text (a Read with a line range, or the same Read again).
+  - Escape hatch: a Read with a line range always returns exact text; a repeated connector call with identical arguments returns the full result.
+  - Never condensed: source code and config files (.ts, .py, .json, .yaml and so on), images, PDFs, notebooks, results with images, the desktop app's own tools, the browser, and screen control.
+  - If Haiku fails or its notes wouldn't be shorter, the full text goes through unchanged.
+- `/savings` counts tokens kept out of the conversation, estimated at 4 characters a token. Haiku's own cost is not subtracted (it reads the full text, at Haiku's much lower price).
+
+## 0.3.0 (11/12/2026)
+- New: effort optimiser (switch "Effort optimiser", on by default). At the start of each reply in the main conversation, plain rules (no AI call) read your message:
+  - a short, plain factual question ending in "?" (what/which/is/can/how many...) → low effort;
+  - a thank-you → low effort;
+  - a short "explain/describe/what is" request → medium effort;
+  - anything else is left alone: carry-on replies ("yes, build it", "re-test", "ok"), any work or deep-thinking word (build, fix, change, review, recommend, why, install, deploy, security...), slash commands, messages with attachments, and anything over 300 characters or 3 lines.
+- Only ever lowers effort, never raises it, and only for the main conversation (helpers keep their own). The status line shows "Effort low for this reply (a simple question)" while it applies.
+- `/savings` counts replies run at lower effort, by level. It counts replies rather than tokens, because the thinking that was skipped can't be measured.
+
+## 0.2.1 (11/12/2026)
+- Fix: the subagent selector read words inside file names and web addresses as part of the task. In the first live test, "CHANGELOG.md" matched the "change" rule, so a read-only helper went to Sonnet instead of Haiku. Paths and addresses are now ignored, and "change" only matches the word itself (change, changes, changed, changing).
+- The live test did confirm the selector works: the helper reported running as claude-sonnet-5-5 rather than Opus.
+
+## 0.2.0 (11/12/2026)
+- New: subagent model selector (switch "Subagent model selector", on by default). When Claude starts a helper agent without naming a model, plain word rules (no AI call) pick one:
+  - risky or deep-thinking work (security, deploy, delete, payments, design, planning, debugging, reviews, and very long briefs) stays on the session's own model;
+  - simple reading, fetching, searching or summarising with no changes goes to Haiku;
+  - everything else goes to Sonnet.
+- Safety limits: never moves a helper to a stronger model than the session's own; never touches a helper whose model Claude chose, forks, teammates or the Plan agent; never sets Sonnet on agent types that may already run on a cheaper model (Explore, web-fetch, claude-code-guide, statusline-setup).
+- `/savings` shows how many helpers were moved and to which model. It counts helpers rather than tokens, because the tokens are still used, just at a lower price.
+- Fix: a switch that was never pressed showed "Off" in the pane even when its default was on.
+
+## 0.1.1 (11/12/2026)
+- Fix: in a batch of browser steps, a screenshot taken deliberately at full size was also counted as a saving. Found in the first live test (3 counted instead of 2; ~1,853 tokens instead of ~960). Now only screenshots this mod halved are counted.
+- Savings totals restart from zero (new storage key `totals-2`), dropping the miscounted test figures.
+
+## 0.1.0 (11/12/2026)
+- First version.
+- Switchboard pane (`/switchboard`): switch each saver on or off; choices are kept across sessions.
+- `/savings`: tokens saved this session and across all sessions, by saver.
+- Half-size browser screenshots: screenshots and zooms in the built-in browser that don't set their own size are taken at 50%, cutting image tokens by about three quarters. No AI model is used. Clicks still use full-size coordinates, so navigation is unaffected.
+- Savings are estimates: worked out from each screenshot's real size where it can be read, otherwise ~900 tokens per screenshot.
+- Placeholders for the planned savers (subagent selector, effort optimiser, input router, handoff). Cache clock is covered by cache-tax.
