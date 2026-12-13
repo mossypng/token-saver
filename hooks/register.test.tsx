@@ -523,8 +523,8 @@ test('the band shows the pacer and the early context warning together', async ($
     { kind: 'seven_day', percentUsed: 80, resetsAt: new Date(now + 84 * H).toISOString() },
     { kind: 'five_hour', percentUsed: 10, resetsAt: new Date(now + 4 * H).toISOString() },
   ])
-  expect(r.usage).toBe('Week 80% used · 50% of week gone · ahead of pace')
-  expect(r.fiveHour?.startsWith('5-hour 10% used · resets in 4h')).toBe(true)
+  expect(r.usage).toBe('Week 80% · 50% of week gone · ahead of pace · resets in 3d 12h')
+  expect(r.fiveHour?.startsWith('5-hour 10% · resets in 4h')).toBe(true)
   expect(r.warn).toBe(
     'Context 180k tokens · next task unrelated? /clear or start fresh; otherwise write a handover first.',
   )
@@ -537,7 +537,7 @@ test('on pace, 180k shows no warning, but the Week line still shows, in grey, wi
   const r = await bandAfterTurn($, on, 180_000, [
     { kind: 'seven_day', percentUsed: 20, resetsAt: new Date(now + 84 * H).toISOString() },
   ])
-  expect(r.usage).toBe('Week 20% used · 50% of week gone · on pace')
+  expect(r.usage).toBe('Week 20% · 50% of week gone · on pace · resets in 3d 12h')
   expect(r.warn).toBe(undefined)
   expect(r.buttons).toEqual([OPEN_ICON])
 })
@@ -587,12 +587,16 @@ test('a meter splits its track into fill, fill past pace, and empty', async () =
   expect(meterShares({ pct: 30, pace: 60, fill: 'plain', over: 'warn' })).toEqual({ fill: 30, over: 0, empty: 70 })
   // Out-of-range readings stay inside the track.
   expect(meterShares({ pct: 120, fill: 'plain', over: 'plain' })).toEqual({ fill: 100, over: 0, empty: 0 })
+  // Any use above 0 fills at least one cell's worth; 0 stays empty.
+  expect(meterShares({ pct: 1, fill: 'plain', over: 'plain' }, 10)).toEqual({ fill: 10, over: 0, empty: 90 })
+  expect(meterShares({ pct: 0, fill: 'plain', over: 'plain' }, 10)).toEqual({ fill: 0, over: 0, empty: 100 })
+  expect(meterShares({ pct: 42, fill: 'plain', over: 'plain' }, 10)).toEqual({ fill: 42, over: 0, empty: 58 })
 })
 
 test('the meter uses the spare width, within 12 to 32 cells', async () => {
   expect(meterCells(undefined)).toBe(12)
   expect(meterCells(50)).toBe(12)
-  expect(meterCells(82)).toBe(20)
+  expect(meterCells(96)).toBe(20)
   expect(meterCells(200)).toBe(32)
 })
 

@@ -1,5 +1,17 @@
 # token-saver changelog
 
+## 0.12.0 (13/12/2026)
+- Band: the Week line ends with "resets in 3d 12h", like the 5-hour line. Why: the two rows now match, and when the week resets matters more than how much of it has gone.
+- Band: any use above 0% fills at least one cell of the meter (meterShares takes a minimum share). 0% still draws empty. Why: at 1% the fill was almost invisible.
+- METER_RESERVED 57 → 76, to make room for the reset time. On narrow windows the meter reaches its 12-cell minimum sooner.
+- Tests: Week line expectations include the reset time; new checks for the minimum fill; the meter-width test follows the new reservation (96 columns now give a 20-cell meter).
+
+## 0.11.2 (13/12/2026)
+- Band: the Week and 5-hour figures drop the word "used" (the bar already says it). Why: redundant.
+- Band: each figure sits in a fixed four-character slot, right-aligned, so "1%", "98%" and "100%" line up on their % signs and the grey details after them start in the same column. Why: rows with different digit counts were misaligned.
+- The meter gets the five characters "used" took (METER_RESERVED 62 → 57). The alert text and paceLine still say "used", because they are read on their own without a bar.
+- Tests: three band expectations updated to the new wording, and the meter-width test follows the new reservation (77 columns now give a 20-cell meter).
+
 ## 0.11.1 (12/12/2026)
 Prepared for sharing on GitHub (mossypng/token-saver). No change to how the mod works.
 - plugin.json: author is now the GitHub name, the description no longer names a person, and the licence is MIT. Why: the repository is public.

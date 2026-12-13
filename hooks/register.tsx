@@ -170,8 +170,11 @@ export function paceAlert(p: Pace | null | undefined, now: number): string | und
 export const METER_MIN = 12
 export const METER_MAX = 32
 // Cells the rest of a row needs beside the meter: the label, the gaps and the
-// longest details ("90% used · 80% of week gone · ahead of pace").
-export const METER_RESERVED = 62
+// longest details (" 90% · 80% of week gone · ahead of pace · resets in 6d 23h").
+export const METER_RESERVED = 76
+// The figure's slot: wide enough for "100%", right-aligned so the % signs
+// line up and the grey details after it start in the same column.
+export const FIGURE_CELLS = 4
 // Half-height bars on a graphite track: chosen from previews on 12/12/2026.
 export const BAR_COLOURS = { track: '#3A3D42', fill: '#9AA0A6', warn: 'warning' } as const
 export const BAR_HEIGHT = 0.5
@@ -188,9 +191,13 @@ export type BandPart = { text: string; tone: Tone }
 export type Meter = { pct: number; pace?: number; fill: Tone; over: Tone }
 export type BandRow = { label: string; bar?: Meter; parts: BandPart[] }
 
-/** A meter's three shares of the track, 0 to 100: fill, fill past pace, and empty. */
-export function meterShares(m: Meter): { fill: number; over: number; empty: number } {
-  const pct = Math.min(100, Math.max(0, m.pct))
+/**
+ * A meter's three shares of the track, 0 to 100: fill, fill past pace, and empty.
+ * Any use above 0 fills at least `minShare` (one cell's worth), so 1% still shows.
+ */
+export function meterShares(m: Meter, minShare = 0): { fill: number; over: number; empty: number } {
+  const raw = Math.min(100, Math.max(0, m.pct))
+  const pct = raw > 0 ? Math.min(100, Math.max(raw, minShare)) : 0
   const pace = m.pace === undefined ? pct : Math.min(100, Math.max(0, m.pace))
   const fill = Math.min(pct, pace)
   return { fill, over: pct - fill, empty: 100 - pct }
@@ -203,7 +210,7 @@ export function bandRows(p: Pace | null | undefined, tokens: number | null | und
     if (p.week) {
       const through = throughPct(p.week.resetsAt, 'seven_day', now)
       const isAhead = isAheadOfPace(p, now)
-      const parts: BandPart[] = [{ text: `${p.week.pct}% used`, tone: 'plain' }]
+      const parts: BandPart[] = [{ text: `${p.week.pct}%`, tone: 'plain' }]
       if (through !== undefined) {
         parts.push({ text: `${through}% of week gone`, tone: 'dim' })
         parts.push(
@@ -212,6 +219,8 @@ export function bandRows(p: Pace | null | undefined, tokens: number | null | und
             : { text: p.week.pct <= through ? 'on pace' : 'slightly ahead', tone: 'dim' },
         )
       }
+      const weekUntil = untilText(p.week.resetsAt, now)
+      if (weekUntil) parts.push({ text: `resets in ${weekUntil}`, tone: 'dim' })
       // Use past an even pace is yellow only when the week is properly ahead.
       const bar: Meter = isAhead
         ? { pct: p.week.pct, pace: through, fill: 'plain', over: 'warn' }
@@ -222,7 +231,7 @@ export function bandRows(p: Pace | null | undefined, tokens: number | null | und
       // Ahead of the 5-hour pace is no warning by itself: yellow only from 75%.
       const tone: Tone = p.fiveHour.pct >= FIVE_HOUR_ALERT ? 'warn' : 'plain'
       const until = untilText(p.fiveHour.resetsAt, now)
-      const parts: BandPart[] = [{ text: `${p.fiveHour.pct}% used`, tone }]
+      const parts: BandPart[] = [{ text: `${p.fiveHour.pct}%`, tone }]
       if (until) parts.push({ text: `resets in ${until}`, tone: 'dim' })
       rows.push({ label: '5-hour', bar: { pct: p.fiveHour.pct, fill: tone, over: tone }, parts })
     }
@@ -850,7 +859,7 @@ export const register: Register = on => {
     const barColour = (tone: Tone) => (tone === 'warn' ? BAR_COLOURS.warn : BAR_COLOURS.fill)
     // A fixed-width meter, so the numbers after it line up however full it is.
     const drawMeter = (m: Meter) => {
-      const share = meterShares(m)
+      const share = meterShares(m, 100 / cells)
       return (
         <Box width={cells} height={1} flexShrink={0} alignItems="center">
           <Box width={cells} height={BAR_HEIGHT} flexDirection="row" backgroundColor={BAR_COLOURS.track}>
@@ -877,9 +886,18 @@ export const register: Register = on => {
                       ·
                     </Text>,
                   ]),
-              <Text key={`p${i}`} {...toneProps(part.tone)} bold={i === 0}>
-                {part.text}
-              </Text>,
+              i === 0 && row.bar ? (
+                // A meter row's figure sits in a fixed, right-aligned slot.
+                <Box key={`p${i}`} width={FIGURE_CELLS} flexShrink={0} flexDirection="row" justifyContent="flex-end">
+                  <Text {...toneProps(part.tone)} bold>
+                    {part.text}
+                  </Text>
+                </Box>
+              ) : (
+                <Text key={`p${i}`} {...toneProps(part.tone)} bold={i === 0}>
+                  {part.text}
+                </Text>
+              ),
             ])}
           </Box>
     )
