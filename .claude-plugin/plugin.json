@@ -1,6 +1,6 @@
 {
   "name": "token-saver",
-  "version": "0.12.0",
+  "version": "0.13.2",
   "description": "Token savers for Claude Code: a switchboard pane, /savings, half-size browser screenshots, a subagent model selector, an effort optimiser, an input router, a context watch, a usage pacer and a Bash output tidier.",
   "author": { "name": "mossypng" },
   "license": "MIT",

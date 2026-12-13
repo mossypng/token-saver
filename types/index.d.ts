@@ -28,7 +28,6 @@ export type UsageWindow = { pct: number; resetsAt?: string }
 
 /** The usage pacer's latest reading of the subscription's windows. */
 export type Pace = { fiveHour?: UsageWindow; week?: UsageWindow }
-
 declare module 'claude-code' {
   interface PluginState {
     'token-saver': {
@@ -40,6 +39,8 @@ declare module 'claude-code' {
       contextWarn: Shaped<number | null>
       /** The usage pacer's latest 5-hour and weekly reading, or null off a subscription. */
       pace: Shaped<Pace | null>
+      /** Counts the band's clock ticks: each one redraws the countdowns. No usage is read. */
+      tick: Shaped<number>
     }
   }
 }

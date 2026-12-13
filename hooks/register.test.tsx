@@ -28,6 +28,11 @@ import {
   meterShares,
   meterCells,
   bandRows,
+  clockText,
+  countdownText,
+  freshen,
+  lockState,
+  nextTickDelay,
 } from './register'
 
 test('the context watch warns from 250k tokens', async () => {
@@ -86,7 +91,7 @@ async function bandAfterTurn(
     const end = texts.findIndex((t, j) => j > i && ['Week', '5-hour', 'Context'].includes(t))
     return texts.slice(i, end < 0 ? undefined : end).join(' ')
   }
-  return { warn: rowFrom('Context'), usage: rowFrom('Week'), fiveHour: rowFrom('5-hour'), usageCalls, modelCalls, buttons, buttonAfterContext }
+  return { warn: rowFrom('Context'), usage: rowFrom('Week'), fiveHour: rowFrom('5-hour'), usageCalls, modelCalls, buttons, buttonAfterContext, texts }
 }
 
 test('with no warnings, the band is the gear button alone', async ($, on) => {
@@ -523,8 +528,9 @@ test('the band shows the pacer and the early context warning together', async ($
     { kind: 'seven_day', percentUsed: 80, resetsAt: new Date(now + 84 * H).toISOString() },
     { kind: 'five_hour', percentUsed: 10, resetsAt: new Date(now + 4 * H).toISOString() },
   ])
-  expect(r.usage).toBe('Week 80% · 50% of week gone · ahead of pace · resets in 3d 12h')
-  expect(r.fiveHour?.startsWith('5-hour 10% · resets in 4h')).toBe(true)
+  // Columns since 0.13.0: figure, week gone, then the countdown and its clock time; no pace words.
+  expect(r.usage?.startsWith('Week 80% 50% of week gone 3d 12h · ')).toBe(true)
+  expect(r.fiveHour?.startsWith('5-hour 10% 4h')).toBe(true)
   expect(r.warn).toBe(
     'Context 180k tokens · next task unrelated? /clear or start fresh; otherwise write a handover first.',
   )
@@ -537,7 +543,7 @@ test('on pace, 180k shows no warning, but the Week line still shows, in grey, wi
   const r = await bandAfterTurn($, on, 180_000, [
     { kind: 'seven_day', percentUsed: 20, resetsAt: new Date(now + 84 * H).toISOString() },
   ])
-  expect(r.usage).toBe('Week 20% · 50% of week gone · on pace · resets in 3d 12h')
+  expect(r.usage?.startsWith('Week 20% 50% of week gone 3d 12h · ')).toBe(true)
   expect(r.warn).toBe(undefined)
   expect(r.buttons).toEqual([OPEN_ICON])
 })
@@ -593,11 +599,11 @@ test('a meter splits its track into fill, fill past pace, and empty', async () =
   expect(meterShares({ pct: 42, fill: 'plain', over: 'plain' }, 10)).toEqual({ fill: 42, over: 0, empty: 58 })
 })
 
-test('the meter uses the spare width, within 12 to 32 cells', async () => {
+test('the meter stretches over the spare width, never under 12 cells', async () => {
   expect(meterCells(undefined)).toBe(12)
   expect(meterCells(50)).toBe(12)
-  expect(meterCells(96)).toBe(20)
-  expect(meterCells(200)).toBe(32)
+  expect(meterCells(96)).toBe(30)
+  expect(meterCells(200)).toBe(134)
 })
 
 test('the band puts warning colour only on what needs attention', async () => {
@@ -607,13 +613,14 @@ test('the band puts warning colour only on what needs attention', async () => {
   }
   const rows = bandRows(ahead, 160_000, NOW)
   expect(rows.map(r => r.label)).toEqual(['Week', '5-hour', 'Context'])
-  // The week's use past an even pace (45% through) is yellow; the 5-hour bar is not.
-  expect(rows[0].bar).toEqual({ pct: 62, pace: 45, fill: 'plain', over: 'warn' })
+  // Ahead of pace (62% used, 45% through), the whole Week bar and figure are amber; the 5-hour bar is not.
+  expect(rows[0].bar).toEqual({ pct: 62, fill: 'warn', over: 'warn' })
   expect(rows[1].bar).toEqual({ pct: 30, fill: 'plain', over: 'plain' })
   // Context has no meter, so its line runs the full width.
   expect(rows[2].bar).toBe(undefined)
-  const warned = rows.flatMap(r => r.parts).filter(x => x.tone === 'warn').map(x => x.text)
-  expect(warned).toEqual(['ahead of pace', '160k tokens'])
+  const all = (r: (typeof rows)[number]) => [...r.parts, ...(r.middle ?? []), ...(r.reset ?? [])]
+  const warned = rows.flatMap(all).filter(x => x.tone === 'warn').map(x => x.text)
+  expect(warned).toEqual(['62%', '160k tokens'])
   // A 5-hour window at 75% or more: its fill and number turn yellow.
   const hot = bandRows({ fiveHour: { pct: 80, resetsAt: iso(NOW + 25 * 60_000) } }, null, NOW)
   expect(hot[0].bar).toEqual({ pct: 80, fill: 'warn', over: 'warn' })
@@ -621,7 +628,82 @@ test('the band puts warning colour only on what needs attention', async () => {
   const calm = bandRows({ week: { pct: 40, resetsAt: iso(NOW + 92.4 * H) } }, 100_000, NOW)
   expect(calm.map(r => r.label)).toEqual(['Week'])
   expect(calm[0].bar).toEqual({ pct: 40, fill: 'plain', over: 'plain' })
-  expect(calm.flatMap(r => r.parts).filter(x => x.tone === 'warn')).toEqual([])
+  expect(calm.flatMap(all).filter(x => x.tone === 'warn')).toEqual([])
   // No reading yet: no rows (the band is then the gear alone).
   expect(bandRows(null, null, NOW)).toEqual([])
+})
+
+// ---------- 0.13.0: columns, clock times, locked state, countdown ----------
+// Times are built in local time, so these hold in any time zone.
+// Sunday 13/12/2026 8:00 pm starts the week; it resets Sunday 20/12/2026 8:00 pm.
+const local = (d: number, hr: number, min = 0) => new Date(2026, 11, d, hr, min).getTime()
+const RESET = local(20, 20)
+
+test('clock times are local, with the weekday when not today', async () => {
+  expect(clockText(local(13, 20), local(13, 15, 50))).toBe('8:00 pm')
+  expect(clockText(local(13, 9, 5), local(13, 1))).toBe('9:05 am')
+  expect(clockText(local(14, 0), local(13, 15))).toBe('Mon 12:00 am')
+  expect(clockText(RESET, local(14, 10))).toBe('Sun 8:00 pm')
+})
+
+test('the countdown shows whole minutes, then seconds in the last minute', async () => {
+  const now = local(13, 15, 50)
+  expect(countdownText(local(13, 20), now)).toBe('4h 10m')
+  expect(countdownText(now + 61_000, now)).toBe('2m')
+  expect(countdownText(now + 60_000, now)).toBe('60s')
+  expect(countdownText(now + 42_300, now)).toBe('43s')
+  expect(countdownText(now - 5_000, now)).toBe('0s')
+  expect(countdownText(now + 3 * 24 * H + 4 * H, now)).toBe('3d 4h')
+})
+
+test('the clock ticks as the minute turns, then every second in the last minute', async () => {
+  const now = local(13, 15, 50)
+  expect(nextTickDelay(null, now)).toBe(60_000)
+  expect(nextTickDelay({ week: { pct: 100, resetsAt: iso(now + 4 * H + 30_000) } }, now)).toBe(30_000)
+  expect(nextTickDelay({ fiveHour: { pct: 100, resetsAt: iso(now + 42_300) } }, now)).toBe(300)
+  // A reset already passed is not waited on.
+  expect(nextTickDelay({ week: { pct: 100, resetsAt: iso(now - 1000) } }, now)).toBe(60_000)
+})
+
+test('a limit at 100% locks the band until its reset; the week comes first', async () => {
+  const now = local(13, 15, 50)
+  const both = {
+    week: { pct: 100, resetsAt: iso(local(13, 20)) },
+    fiveHour: { pct: 19, resetsAt: iso(now + 20 * 60_000) },
+  }
+  expect(lockState(both, now)).toEqual({
+    kind: 'seven_day',
+    title: 'Weekly limit reached',
+    back: 'Back at 8:00 pm · 4h 10m to go',
+    until: '4h 10m',
+    waitPct: 98,
+    barLabel: 'Week countdown',
+    other: '5-hour window 19% · resets in 20m',
+  })
+  const five = lockState({ week: { pct: 40, resetsAt: iso(RESET) }, fiveHour: { pct: 100, resetsAt: iso(now + 20 * 60_000) } }, now)
+  expect(five?.title).toBe('5-hour limit reached')
+  expect(five?.barLabel).toBe('5-hour countdown')
+  expect(five?.other?.startsWith('Week window 40% · resets in ')).toBe(true)
+  // Under 100%, or past the reset, nothing is locked.
+  expect(lockState({ week: { pct: 99, resetsAt: iso(RESET) } }, now)).toBe(undefined)
+  const passed = { week: { pct: 100, resetsAt: iso(now - 1000) } }
+  expect(lockState(passed, now)).toBe(undefined)
+  // A window past its reset reads 0% until the next reading.
+  expect(freshen(passed, now)).toEqual({ week: { pct: 0 } })
+})
+
+test('the locked band shows the limit, when it is back, and the countdown', async ($, on) => {
+  const now = Date.now()
+  const r = await bandAfterTurn($, on, 100_000, [
+    { kind: 'seven_day', percentUsed: 100, resetsAt: new Date(now + 4 * H + 10 * 60_000 + 30_000).toISOString() },
+    { kind: 'five_hour', percentUsed: 19, resetsAt: new Date(now + 20 * 60_000 + 30_000).toISOString() },
+  ])
+  expect(r.texts.includes('Weekly limit reached')).toBe(true)
+  expect(r.texts.some(t => t.startsWith('Back at ') && t.endsWith(' · 4h 11m to go'))).toBe(true)
+  expect(r.texts.includes('4h 11m')).toBe(true)
+  expect(r.texts.includes('Week countdown')).toBe(true)
+  expect(r.texts.some(t => t.startsWith('5-hour window 19% · resets in 2'))).toBe(true)
+  // The normal rows give way to the locked block; the gear stays.
+  expect(r.usage).toBe(undefined)
+  expect(r.buttons).toEqual([OPEN_ICON])
 })

@@ -1,5 +1,32 @@
 # token-saver changelog
 
+## 0.13.2 (13/12/2026)
+- Band: the reset at the right end is now two fixed slots, the countdown right-aligned ("6d 22h", "3h 52m") and the clock time left-aligned ("Sun 8:00 pm", "Mon 1:00 am"), with the dot between them. Why: the hours, minutes, dots and weekdays did not line up from row to row, because each row's reset was right-aligned as one piece.
+- Band: more space before the gear button (GEAR_GAP, 3 cells), beside the meter rows and the locked card.
+- METER_RESERVED 61 → 66 for the wider reset slots and gap. Tests: the meter-width test follows (96 columns give about 30 cells). 41 in all.
+
+## 0.13.1 (13/12/2026)
+Reworked after seeing 0.13.0 in the app: it strayed too far from the chosen mock-ups, and the pace column took too much room. 0.13.0 was installed locally only, never pushed.
+- Band: the meters stretch again, filling the room the other columns leave (no 32-cell cap now), as in mock-up B. Every meter row keeps the same columns, so the meters are the same length.
+- Band: the pace words ("on pace", "slightly ahead", "ahead of pace") are gone; "50% of week gone" stays beside the figure. Ahead of pace still turns the Week bar and figure amber.
+- Band: resets sit hard right as in mock-up B: a bold countdown and a grey clock time, "6d 23h · Sun 8:00 pm", without the words "resets in".
+- Band: the Today row (daily budget) is removed, with its switch and stored figures. Why: "% of week gone" already does that job.
+- Band: the locked state follows mock-up C: a red rounded border; "Weekly limit reached" in red with "Back at 8:00 pm · 4h 10m to go" under it; a large countdown on the right (large on desktop; the terminal has one text size); a full-width red bar; and a grey footer, "Week countdown" on the left and the other window ("5-hour window 19% · resets in 20m") on the right. No padlock: the band has no icons, and symbol characters drew at the wrong width in 0.9.0.
+- METER_RESERVED 87 → 61; it now only sets the meter's minimum fill (one cell's worth), not its width.
+- Tests: expectations follow the new columns and locked card; the daily budget tests are removed. 41 in all.
+
+## 0.13.0 (13/12/2026)
+The band gets aligned columns, a locked state, a live countdown and a daily budget. Chosen from mock-ups on 13/12/2026 (a mix of B "column grid" and C "locked state").
+- Band: meter rows are now columns: label, meter, figure, a fixed-width pace column ("50% of week gone · on pace"), then the reset. Why: the two "resets in" notes did not line up. The dots between figure, pace and reset are gone; the columns separate them.
+- Band: each reset shows the clock time too: "resets in 4h 10m · 8:00 pm", with the weekday when it is not today ("Sun 8:00 pm"). Local time.
+- Band: ahead of pace, the whole Week bar and its figure turn amber, not only the part past an even pace. "ahead of pace" stays amber. Why: a clearer early warning before the limit.
+- Band: locked state. When the week or the 5-hour window reaches 100%, the rows give way to one red block: "Weekly limit reached" (or "5-hour limit reached") · "back at 8:00 pm", a red bar showing how far through the window it is, the countdown, and the other window's figures in grey. The week wins when both are locked. Claude's own "Weekly limit reached" banner stays: mods cannot hide it (it is not one of the parts the mod API exposes).
+- Band: live countdown. A local timer redraws the band each time the countdown's minute changes, then every second in the last minute. It reads only the stored reading and the PC's clock: no request to Claude and no usage. A window whose reset time has passed reads 0% until the next reading.
+- Band: new Today row under Week, "Today 14% · 8% left" (amber, "2% over", once spent). Today's budget is what was left of the week at local midnight, shared by hours between today and the rest of the week, so short days (the evening the week starts, the last day before the reset) get a short share and an unused day raises every later day's share. It is fixed for the day. Start-of-day figures are kept in the mod's store (day-1, last-week-1), shared by all sessions. Use on another device overnight only shows after your next message here, so it counts against today.
+- Switchboard: new "Daily budget" switch (on by default; needs the usage pacer).
+- METER_RESERVED 76 → 87 for the pace column and clock time. On narrow windows the meter reaches its 12-cell minimum sooner.
+- Tests: band expectations follow the columns; new checks for clock times, the countdown, the tick timing, the locked state (functions and the drawn band), the daily budget (including a skipped Monday) and the Today row. 43 in all.
+
 ## 0.12.0 (13/12/2026)
 - Band: the Week line ends with "resets in 3d 12h", like the 5-hour line. Why: the two rows now match, and when the week resets matters more than how much of it has gone.
 - Band: any use above 0% fills at least one cell of the meter (meterShares takes a minimum share). 0% still draws empty. Why: at 1% the fill was almost invisible.

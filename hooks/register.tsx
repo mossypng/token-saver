@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { EffortPlan, Pace, Routed, Savings, Switches, Tally } from '../types'
+import type { EffortPlan, Pace, Routed, Savings, Switches, Tally, UsageWindow } from '../types'
 
 // token-saver: a switchboard pane, /savings, half-size browser
 // screenshots, a subagent model selector, an effort optimiser, an input
@@ -148,6 +148,106 @@ export function paceLine(p: Pace | null | undefined, now: number): string | unde
   return parts.join(' · ')
 }
 
+// ---------- clock texts, countdowns and the daily budget (0.13.0) ----------
+// All of this runs on the PC's own clock and the last reading the engine
+// already pushed: nothing here asks Claude for anything or uses any usage.
+
+const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+
+const parseMs = (iso: string | undefined) => (iso ? Date.parse(iso) : NaN)
+
+/** The local calendar day of `ms`, as YYYY-MM-DD. */
+export function localDay(ms: number): string {
+  const d = new Date(ms)
+  const two = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`
+}
+
+/** "8:00 pm" for a time today, "Sun 8:00 pm" for any other day; local time. */
+export function clockText(ms: number, now: number): string {
+  const d = new Date(ms)
+  const hr = d.getHours()
+  const time = `${hr % 12 || 12}:${String(d.getMinutes()).padStart(2, '0')} ${hr < 12 ? 'am' : 'pm'}`
+  return localDay(ms) === localDay(now) ? time : `${WEEKDAYS[d.getDay()]} ${time}`
+}
+
+/**
+ * The locked state's countdown: whole minutes rounded up ("4h 10m", "1m"),
+ * then seconds in the last minute ("42s").
+ */
+export function countdownText(resetMs: number, now: number): string {
+  const ms = Math.max(0, resetMs - now)
+  if (ms <= 60_000) return `${Math.ceil(ms / 1000)}s`
+  const mins = Math.ceil(ms / 60_000)
+  const d = Math.floor(mins / 1440)
+  const hr = Math.floor((mins % 1440) / 60)
+  const m = mins % 60
+  return d > 0 ? `${d}d ${hr}h` : hr > 0 ? `${hr}h ${m}m` : `${m}m`
+}
+
+/** A reading whose window has already reset counts as 0%, until the next reading arrives. */
+export function freshen(p: Pace | null | undefined, now: number): Pace | null {
+  if (!p) return null
+  const one = (w: UsageWindow | undefined) => (w && parseMs(w.resetsAt) <= now ? { pct: 0 } : w)
+  const fiveHour = one(p.fiveHour)
+  const week = one(p.week)
+  return { ...(fiveHour ? { fiveHour } : {}), ...(week ? { week } : {}) }
+}
+
+/** The locked state, when a window is at 100% and has not yet reset. */
+export type Lock = {
+  kind: 'seven_day' | 'five_hour'
+  /** "Weekly limit reached" or "5-hour limit reached". */
+  title: string
+  /** The line under the title: "Back at 8:00 pm · 4h 10m to go". */
+  back: string
+  /** The large countdown: "4h 10m", then "42s" in the last minute. */
+  until: string
+  /** How far through the locked window the clock is, for the red bar. */
+  waitPct: number
+  /** The footer's left side: "Week countdown" or "5-hour countdown". */
+  barLabel: string
+  /** The footer's right side: the other window, "5-hour window 19% · resets in 20m". */
+  other?: string
+}
+
+/** Which limit locks the band, if any: the week first, as it is the longer wait. */
+export function lockState(p: Pace | null | undefined, now: number): Lock | undefined {
+  const isLocked = (w: UsageWindow | undefined) => !!w && w.pct >= 100 && parseMs(w.resetsAt) > now
+  const kind = isLocked(p?.week) ? 'seven_day' : isLocked(p?.fiveHour) ? 'five_hour' : undefined
+  if (!kind || !p) return undefined
+  const w = (kind === 'seven_day' ? p.week : p.fiveHour) as UsageWindow
+  const reset = parseMs(w.resetsAt)
+  const otherW = kind === 'seven_day' ? p.fiveHour : p.week
+  const otherUntil = otherW ? untilText(otherW.resetsAt, now) : undefined
+  const other = otherW
+    ? `${kind === 'seven_day' ? '5-hour' : 'Week'} window ${otherW.pct}%` + (otherUntil ? ` · resets in ${otherUntil}` : '')
+    : undefined
+  const until = countdownText(reset, now)
+  return {
+    kind,
+    title: kind === 'seven_day' ? 'Weekly limit reached' : '5-hour limit reached',
+    back: `Back at ${clockText(reset, now)} · ${until} to go`,
+    until,
+    waitPct: throughPct(w.resetsAt, kind, now) ?? 0,
+    barLabel: kind === 'seven_day' ? 'Week countdown' : '5-hour countdown',
+    ...(other ? { other } : {}),
+  }
+}
+
+/**
+ * When the band's clock should next tick: as the nearest reset's countdown
+ * changes its minute, then every second in its last minute; once a minute
+ * with no reset ahead.
+ */
+export function nextTickDelay(p: Pace | null | undefined, now: number): number {
+  const ahead = [p?.week?.resetsAt, p?.fiveHour?.resetsAt].map(parseMs).filter(r => Number.isFinite(r) && r > now)
+  if (ahead.length === 0) return 60_000
+  const left = Math.min(...ahead) - now
+  if (left <= 60_000) return Math.max(200, left % 1000 || 1000)
+  return Math.max(1000, left % 60_000 || 60_000)
+}
+
 /** The band's warning: only when the week is ahead of pace or the 5-hour window is nearly spent. */
 export function paceAlert(p: Pace | null | undefined, now: number): string | undefined {
   if (!p) return undefined
@@ -167,29 +267,58 @@ export function paceAlert(p: Pace | null | undefined, now: number): string | und
 // A dark graphite track (its end is 100%) holds a grey fill (current use).
 // On the Week meter, use past an even pace is yellow while the week is ahead.
 
+// Since 0.13.0 the meter stretches to fill the room the other columns leave
+// (as in the chosen mock-up B), never narrower than METER_MIN.
 export const METER_MIN = 12
-export const METER_MAX = 32
-// Cells the rest of a row needs beside the meter: the label, the gaps and the
-// longest details (" 90% · 80% of week gone · ahead of pace · resets in 6d 23h").
-export const METER_RESERVED = 76
+// Cells the rest of a row needs beside the meter: the label, the gaps, the
+// figure, the week-gone column, the reset slots and the gear button with its gap.
+export const METER_RESERVED = 66
 // The figure's slot: wide enough for "100%", right-aligned so the % signs
 // line up and the grey details after it start in the same column.
 export const FIGURE_CELLS = 4
+// The week-gone column, wide enough for "100% of week gone". Every meter row
+// keeps it (the 5-hour row empty), so all meters are the same length.
+export const PACE_CELLS = 17
+// The reset at the right edge, in two slots (0.13.2): the countdown, wide
+// enough for "23h 59m" and right-aligned, then the clock time, wide enough for
+// "Sun 12:00 pm" and left-aligned, with the dot between them.
+export const COUNTDOWN_CELLS = 7
+export const CLOCK_CELLS = 12
+// Space between the meter rows (or the locked card) and the gear button.
+export const GEAR_GAP = 3
 // Half-height bars on a graphite track: chosen from previews on 12/12/2026.
-export const BAR_COLOURS = { track: '#3A3D42', fill: '#9AA0A6', warn: 'warning' } as const
+// 0.13.0 adds red ('error') for the locked state.
+export const BAR_COLOURS = { track: '#3A3D42', fill: '#9AA0A6', warn: 'warning', error: 'error' } as const
 export const BAR_HEIGHT = 0.5
 
-/** The meter's length in cells for a band `bodyColumns` wide: the spare room, within 12 to 32. */
+/**
+ * About how many cells the stretched meter gets in a band `bodyColumns` wide,
+ * at least 12. Used for the minimum fill (one cell's worth), not for its width.
+ */
 export function meterCells(bodyColumns: number | undefined): number {
   if (typeof bodyColumns !== 'number' || !Number.isFinite(bodyColumns)) return METER_MIN
-  return Math.min(METER_MAX, Math.max(METER_MIN, Math.floor(bodyColumns - METER_RESERVED)))
+  return Math.max(METER_MIN, Math.floor(bodyColumns - METER_RESERVED))
 }
 
-export type Tone = 'plain' | 'dim' | 'warn'
-export type BandPart = { text: string; tone: Tone }
+export type Tone = 'plain' | 'dim' | 'warn' | 'error'
+export type BandPart = { text: string; tone: Tone; bold?: boolean }
 /** A meter: `pct` used; with `pace`, use past it takes `over`'s tone. */
 export type Meter = { pct: number; pace?: number; fill: Tone; over: Tone }
-export type BandRow = { label: string; bar?: Meter; parts: BandPart[] }
+/**
+ * One band row. A meter row's `parts` is its figure alone, `middle` fills the
+ * fixed pace column and `reset` the column after it. Context has `parts` only.
+ */
+export type BandRow = { label: string; bar?: Meter; parts: BandPart[]; middle?: BandPart[]; reset?: BandPart[] }
+
+/** A bold "4h 10m" and a grey "8:00 pm" (or "Sun 8:00 pm"), or nothing without a reset time. */
+function resetParts(resetsAt: string | undefined, now: number): BandPart[] {
+  const until = untilText(resetsAt, now)
+  if (!until) return []
+  return [
+    { text: until, tone: 'plain', bold: true },
+    { text: clockText(parseMs(resetsAt), now), tone: 'dim' },
+  ]
+}
 
 /**
  * A meter's three shares of the track, 0 to 100: fill, fill past pace, and empty.
@@ -209,31 +338,27 @@ export function bandRows(p: Pace | null | undefined, tokens: number | null | und
   if (p) {
     if (p.week) {
       const through = throughPct(p.week.resetsAt, 'seven_day', now)
-      const isAhead = isAheadOfPace(p, now)
-      const parts: BandPart[] = [{ text: `${p.week.pct}%`, tone: 'plain' }]
-      if (through !== undefined) {
-        parts.push({ text: `${through}% of week gone`, tone: 'dim' })
-        parts.push(
-          isAhead
-            ? { text: 'ahead of pace', tone: 'warn' }
-            : { text: p.week.pct <= through ? 'on pace' : 'slightly ahead', tone: 'dim' },
-        )
-      }
-      const weekUntil = untilText(p.week.resetsAt, now)
-      if (weekUntil) parts.push({ text: `resets in ${weekUntil}`, tone: 'dim' })
-      // Use past an even pace is yellow only when the week is properly ahead.
-      const bar: Meter = isAhead
-        ? { pct: p.week.pct, pace: through, fill: 'plain', over: 'warn' }
-        : { pct: p.week.pct, fill: 'plain', over: 'plain' }
-      rows.push({ label: 'Week', bar, parts })
+      // Ahead of pace, the whole Week bar and its figure turn amber (0.13.0);
+      // no pace words: "% of week gone" beside the figure says the rest.
+      const tone: Tone = isAheadOfPace(p, now) ? 'warn' : 'plain'
+      rows.push({
+        label: 'Week',
+        bar: { pct: p.week.pct, fill: tone, over: tone },
+        parts: [{ text: `${p.week.pct}%`, tone }],
+        middle: through === undefined ? [] : [{ text: `${through}% of week gone`, tone: 'dim' }],
+        reset: resetParts(p.week.resetsAt, now),
+      })
     }
     if (p.fiveHour) {
       // Ahead of the 5-hour pace is no warning by itself: yellow only from 75%.
       const tone: Tone = p.fiveHour.pct >= FIVE_HOUR_ALERT ? 'warn' : 'plain'
-      const until = untilText(p.fiveHour.resetsAt, now)
-      const parts: BandPart[] = [{ text: `${p.fiveHour.pct}%`, tone }]
-      if (until) parts.push({ text: `resets in ${until}`, tone: 'dim' })
-      rows.push({ label: '5-hour', bar: { pct: p.fiveHour.pct, fill: tone, over: tone }, parts })
+      rows.push({
+        label: '5-hour',
+        bar: { pct: p.fiveHour.pct, fill: tone, over: tone },
+        parts: [{ text: `${p.fiveHour.pct}%`, tone }],
+        middle: [],
+        reset: resetParts(p.fiveHour.resetsAt, now),
+      })
     }
   }
   // The early mark is decided at turn end; here any stored reading shows.
@@ -328,8 +453,12 @@ const pace = atom({ plugin: 'token-saver', key: 'pace' } as const, null as Pace 
   shape: 'pace-1',
 })
 
+// The band's clock: each tick redraws the countdowns from the PC's clock alone.
+const tick = atom({ plugin: 'token-saver', key: 'tick' } as const, 0, { shape: 'tick-1' })
+
 const STORE_SWITCHES = 'switches-1'
 const STORE_TOTALS = 'totals-2'
+
 
 // ---------- savings bookkeeping ----------
 
@@ -747,11 +876,30 @@ export function savingsLines(title: string, all: Savings): string[] {
 }
 
 export const register: Register = on => {
+  // Whether the band's clock loop is running in this copy of the module.
+  let isTicking = false
+
   on('session.start', async ($, e, next) => {
     const saved = (await $.store.get(STORE_SWITCHES)) as Switches | undefined
     if (saved) await update($, switches, () => ({ ...DEFAULT_SWITCHES, ...saved }))
     await $.command.register({ name: 'savings', description: 'Show tokens saved by each token-saver mod' })
     await $.command.register({ name: 'switchboard', description: 'Open the token-saver switchboard pane' })
+    // The band's clock: one local timer, rescheduled after each tick. It reads
+    // only the stored reading and the PC's clock; it never asks Claude anything.
+    if (!isTicking) {
+      isTicking = true
+      const loop = async () => {
+        try {
+          const delay = nextTickDelay(await read($, pace), await $.clock.now())
+          $.clock.after(delay, () => {
+            update($, tick, n => n + 1).then(loop, () => (isTicking = false))
+          })
+        } catch {
+          isTicking = false
+        }
+      }
+      void loop()
+    }
     return next(e)
   })
 
@@ -824,10 +972,14 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.props.hasSurvey) return next(e)
-    const p = (await isOn($, 'pacer')) ? await read($, pace) : null
+    const raw = (await isOn($, 'pacer')) ? await read($, pace) : null
+    // Reading the tick makes each tick of the band's clock redraw the band.
+    await read($, tick)
     // The clock is read only when there is a reading to compare it with.
-    const now = p ? await $.clock.now() : 0
+    const now = raw ? await $.clock.now() : 0
+    const p = freshen(raw, now)
     const tokens = await read($, contextWarn)
+    const lock = lockState(p, now)
     const rows = bandRows(p, tokens, now)
     const cells = meterCells(e.props.bodyColumns)
     const { Box, Text, Button } = $.ui.resolve(e)
@@ -852,17 +1004,40 @@ export const register: Register = on => {
         {openButton()}
       </Box>
     )
-    if (rows.length === 0) return slimRow
+    if (rows.length === 0 && !lock) return slimRow
     // Note: never name a variable `h` in this module: JSX compiles to h(...).
     const toneProps = (tone: Tone) =>
-      tone === 'warn' ? { color: 'warning' } : tone === 'dim' ? { dimColor: true } : {}
-    const barColour = (tone: Tone) => (tone === 'warn' ? BAR_COLOURS.warn : BAR_COLOURS.fill)
-    // A fixed-width meter, so the numbers after it line up however full it is.
-    const drawMeter = (m: Meter) => {
+      tone === 'warn'
+        ? { color: 'warning' }
+        : tone === 'error'
+          ? { color: 'error' }
+          : tone === 'dim'
+            ? { dimColor: true }
+            : {}
+    const barColour = (tone: Tone) =>
+      tone === 'warn' ? BAR_COLOURS.warn : tone === 'error' ? BAR_COLOURS.error : BAR_COLOURS.fill
+    // Parts joined by grey separator dots, so colour lands on words alone.
+    const joined = (parts: BandPart[], prefix: string) =>
+      parts.flatMap((part, i) => [
+        ...(i === 0
+          ? []
+          : [
+              <Text key={`${prefix}s${i}`} dimColor>
+                ·
+              </Text>,
+            ]),
+        <Text key={`${prefix}p${i}`} {...toneProps(part.tone)} bold={part.bold === true}>
+          {part.text}
+        </Text>,
+      ])
+    // A meter that stretches to fill the room the other columns leave (0.13.0,
+    // as in mock-up B). Every meter row has the same columns, so the meters
+    // are the same length and the figures after them line up.
+    const drawMeter = (m: Meter, key = 'meter') => {
       const share = meterShares(m, 100 / cells)
       return (
-        <Box width={cells} height={1} flexShrink={0} alignItems="center">
-          <Box width={cells} height={BAR_HEIGHT} flexDirection="row" backgroundColor={BAR_COLOURS.track}>
+        <Box key={key} flexGrow={1} minWidth={METER_MIN} height={1} flexDirection="row" alignItems="center">
+          <Box flexGrow={1} height={BAR_HEIGHT} flexDirection="row" backgroundColor={BAR_COLOURS.track}>
             <Box width={0} height={BAR_HEIGHT} flexGrow={share.fill} backgroundColor={barColour(m.fill)} />
             <Box width={0} height={BAR_HEIGHT} flexGrow={share.over} backgroundColor={barColour(m.over)} />
             <Box width={0} height={BAR_HEIGHT} flexGrow={share.empty} />
@@ -870,6 +1045,40 @@ export const register: Register = on => {
         </Box>
       )
     }
+    // A meter row in columns: label, meter, figure, the week-gone column, then
+    // the reset, right-aligned at the right edge (0.13.0, mock-up B).
+    const drawMeterRow = (row: BandRow) => (
+      <Box key={row.label} flexDirection="row" alignItems="center" gap={1}>
+        <Box width={8} flexShrink={0}>
+          <Text dimColor>{row.label}</Text>
+        </Box>
+        {drawMeter(row.bar as Meter)}
+        <Box width={FIGURE_CELLS} flexShrink={0} flexDirection="row" justifyContent="flex-end">
+          <Text {...toneProps(row.parts[0]?.tone ?? 'plain')} bold>
+            {row.parts[0]?.text ?? ''}
+          </Text>
+        </Box>
+        <Box width={PACE_CELLS} flexShrink={0} flexDirection="row">
+          {joined(row.middle ?? [], 'm')}
+        </Box>
+        {/* The reset in two fixed slots (0.13.2): the countdown right-aligned,
+            the dot, then the clock time left-aligned, so the hours, minutes,
+            dots and weekdays line up from row to row. */}
+        <Box width={COUNTDOWN_CELLS} flexShrink={0} flexDirection="row" justifyContent="flex-end">
+          {row.reset?.[0] ? (
+            <Text {...toneProps(row.reset[0].tone)} bold={row.reset[0].bold === true}>
+              {row.reset[0].text}
+            </Text>
+          ) : null}
+        </Box>
+        <Box width={1} flexShrink={0}>
+          {row.reset?.[1] ? <Text dimColor>·</Text> : null}
+        </Box>
+        <Box width={CLOCK_CELLS} flexShrink={0} flexDirection="row">
+          {row.reset?.[1] ? <Text {...toneProps(row.reset[1].tone)}>{row.reset[1].text}</Text> : null}
+        </Box>
+      </Box>
+    )
     const drawRow = (row: BandRow) => (
           <Box key={row.label} flexDirection="row" gap={1}>
             <Box width={8} flexShrink={0}>
@@ -901,14 +1110,50 @@ export const register: Register = on => {
             ])}
           </Box>
     )
+    // The locked state (0.13.0, mock-up C): a red-bordered card in place of the
+    // meter rows. Title and "Back at ..." on the left, a large countdown on the
+    // right (large on desktop; the terminal has one text size), a full-width red
+    // bar, and a grey footer. The countdown ticks from the PC's clock; the
+    // figures wait for the next reading. No padlock: the band has no icons, and
+    // symbol characters drew at the wrong width in 0.9.0.
+    if (lock) {
+      return (
+        <Box flexDirection="column" rowGap="xs">
+          <Box key="locked" flexDirection="row" alignItems="center" gap={GEAR_GAP}>
+            <Box key="lock-card" flexDirection="column" flexGrow={1} rowGap="xs" borderStyle="round" borderColor="error" paddingX={1}>
+              <Box key="lock-head" flexDirection="row" alignItems="center" gap={1}>
+                <Box flexDirection="column" flexGrow={1}>
+                  <Text color="error" bold>
+                    {lock.title}
+                  </Text>
+                  <Text dimColor>{lock.back}</Text>
+                </Box>
+                <Text bold size="title">
+                  {lock.until}
+                </Text>
+              </Box>
+              <Box key="lock-bar" flexDirection="row">
+                {drawMeter({ pct: lock.waitPct, fill: 'error', over: 'error' }, 'lock-meter')}
+              </Box>
+              <Box key="lock-foot" flexDirection="row" justifyContent="space-between" gap={1}>
+                <Text dimColor>{lock.barLabel}</Text>
+                {lock.other ? <Text dimColor>{lock.other}</Text> : null}
+              </Box>
+            </Box>
+            {openButton()}
+          </Box>
+          {lineRows.map(drawRow)}
+        </Box>
+      )
+    }
     return (
       <Box flexDirection="column" rowGap="xs">
         {meterRows.length === 0 ? (
           slimRow
         ) : (
-          <Box key="meters" flexDirection="row" alignItems="center" gap={1}>
+          <Box key="meters" flexDirection="row" alignItems="center" gap={GEAR_GAP}>
             <Box flexDirection="column" rowGap="xs" flexGrow={1}>
-              {meterRows.map(drawRow)}
+              {meterRows.map(drawMeterRow)}
             </Box>
             {openButton()}
           </Box>

@@ -6,7 +6,7 @@ A Claude Code mod that uses fewer tokens and shows your usage at a glance.
 
 Each saver can be switched on or off in the switchboard pane.
 
-- **Usage band:** above the prompt, a Week line and a 5-hour line show how much of each usage window you've used. Yellow appears only when something needs attention: when the week is running ahead of an even pace, or when the 5-hour window passes 75%.
+- **Usage band:** above the prompt, a Week line and a 5-hour line show how much of each usage window you've used. Yellow appears only when something needs attention: when the week is running ahead of an even pace, or when the 5-hour window passes 75%. When a limit is reached, the band turns red with a countdown to the reset, worked out on your own clock without using any usage.
 - **Context watch:** when the conversation passes 250k tokens (150k when your week is ahead of pace), a Context line suggests a handover or a fresh session.
 - **Switchboard pane:** the ⚙ button above the prompt, `/switchboard` or `/savings` opens it. It holds the on/off switches, your usage pace, and the tokens saved this session and across all sessions.
 - **Half-size browser screenshots:** screenshots in the built-in browser that don't set their own size are taken at half size, which uses about a quarter of the image tokens. Zooms are left at full size.
