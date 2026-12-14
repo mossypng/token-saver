@@ -6,9 +6,9 @@ A Claude Code mod that uses fewer tokens and shows your usage at a glance.
 
 Each saver can be switched on or off in the switchboard pane.
 
-- **Usage band:** above the prompt, a Week line and a 5-hour line show how much of each usage window you've used. Yellow appears only when something needs attention: when the week is running ahead of an even pace, or when the 5-hour window passes 75%. When a limit is reached, the band turns red with a countdown to the reset, worked out on your own clock without using any usage.
-- **Context watch:** when the conversation passes 250k tokens (150k when your week is ahead of pace), a Context line suggests a handover or a fresh session.
-- **Switchboard pane:** the ⚙ button above the prompt, `/switchboard` or `/savings` opens it. It holds the on/off switches, your usage pace, and the tokens saved this session and across all sessions.
+- **Usage band:** above the prompt, a Week line and a 5-hour line show how much of each usage window you've used. Yellow appears only when something needs attention: when the week is running ahead of an even pace, or when the 5-hour window passes 75%. When a limit is reached, the band turns red with a countdown to the reset, worked out on your own clock without using any usage. If your PC's clock is behind (a reset further off than its window allows), countdowns are hidden and a Clock line says so.
+- **Context watch:** when the conversation passes 250k tokens (150k when your week is ahead of pace), a Context line suggests writing a handover and starting fresh. It is hidden while a limit is reached.
+- **Switchboard pane:** the ⚙ button above the prompt, `/switchboard` or `/savings` opens it. It holds usage meters like the band's, the on/off switches in two groups (saving tokens, watching usage) with a line on what each does, and a table of tokens saved this session and across all sessions.
 - **Half-size browser screenshots:** screenshots in the built-in browser that don't set their own size are taken at half size, which uses about a quarter of the image tokens. Zooms are left at full size.
 - **Subagent model selector:** a helper agent started without a model gets one picked by plain word rules. Simple reading and searching goes to Haiku, risky or deep work stays on your session's model, and everything else goes to Sonnet. It never moves a helper to a stronger model.
 - **Effort optimiser:** short, plain questions run at lower effort. It only ever lowers effort, never raises it.

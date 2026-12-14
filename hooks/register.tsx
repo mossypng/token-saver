@@ -10,52 +10,60 @@ import type { EffortPlan, Pace, Routed, Savings, Switches, Tally, UsageWindow } 
 const PANE = 'token-saver'
 // The band's button, which opens the pane: one glyph, so it draws small and square.
 export const OPEN_ICON = '⚙' // ⚙ gear
-type Feature = { id: string; name: string; isBuilt: boolean; note: string }
+// The pane's two groups (0.14.0): savers that cut tokens, and watchers that warn.
+type Feature = { id: string; name: string; isBuilt: boolean; note: string; group: 'save' | 'watch' }
 
 const FEATURES: Feature[] = [
   {
     id: 'browser',
+    group: 'save',
     name: 'Half-size browser screenshots',
     isBuilt: true,
     note: 'Asks the built-in browser for screenshots at 50% size.',
   },
   {
     id: 'subagents',
+    group: 'save',
     name: 'Subagent model selector',
     isBuilt: true,
     note: 'Sends simple helper tasks to Haiku, standard ones to Sonnet; risky ones stay put.',
   },
   {
     id: 'effort',
+    group: 'save',
     name: 'Effort optimiser',
     isBuilt: true,
     note: 'Lowers thinking effort for simple questions; never raises it.',
   },
   {
     id: 'input',
+    group: 'save',
     name: 'Input router',
     isBuilt: true,
     note: 'Big files and connector results go to Haiku; Claude gets notes.',
   },
   {
     id: 'context',
+    group: 'watch',
     name: 'Context watch',
     isBuilt: true,
     note: 'Warns above the prompt once the conversation passes 250k tokens (150k when ahead of weekly pace). No AI calls.',
   },
   {
     id: 'pacer',
+    group: 'watch',
     name: 'Usage pacer',
     isBuilt: true,
     note: 'Shows 5-hour and weekly usage against time; warns above the prompt when ahead of pace. No AI calls.',
   },
   {
     id: 'bash',
+    group: 'save',
     name: 'Bash output tidier',
     isBuilt: true,
     note: 'Strips colour codes, progress-bar redraws, npm notices and repeated lines from command output. Errors are never cut.',
   },
-  { id: 'cache', name: 'Cache clock', isBuilt: false, note: 'Handled by cache-tax.' },
+  { id: 'cache', name: 'Cache clock', isBuilt: false, note: 'Handled by cache-tax.', group: 'watch' },
 ]
 
 const DEFAULT_SWITCHES: Switches = {
@@ -73,17 +81,16 @@ const DEFAULT_SWITCHES: Switches = {
 export const CONTEXT_WARN_AT = 250_000
 export const CONTEXT_WARN_EARLY_AT = 150_000
 
+// The Context line's advice, the same at either mark (0.14.0).
+export const CONTEXT_ADVICE = 'a good time to write a handover and start fresh.'
+
 /**
  * The warning line for a conversation of `tokens`, or undefined below the
- * mark. Ahead of weekly pace, the mark is 150k and the line says why.
+ * mark. Ahead of weekly pace, the mark is 150k instead of 250k.
  */
 export function contextWarning(tokens: number | undefined, isAhead = false): string | undefined {
   if (tokens === undefined || tokens < (isAhead ? CONTEXT_WARN_EARLY_AT : CONTEXT_WARN_AT)) return undefined
-  const k = Math.round(tokens / 1000)
-  if (tokens < CONTEXT_WARN_AT) {
-    return `Context is ${k}k tokens and your week is ahead of pace: if the next task is unrelated, /clear or start a fresh session; otherwise write a handover first.`
-  }
-  return `Context is ${k}k tokens: a good time to write a handover and start a fresh session.`
+  return `Context is ${Math.round(tokens / 1000)}k tokens: ${CONTEXT_ADVICE}`
 }
 
 // ---------- usage pacer ----------
@@ -114,8 +121,26 @@ export function throughPct(resetsAt: string | undefined, kind: string, now: numb
   return Math.round(Math.min(100, Math.max(0, 100 - left * 100)))
 }
 
-/** Whether the week's use runs AHEAD_BY points or more ahead of the clock. */
+// Leeway before a reset counts as impossibly far away.
+const CLOCK_SLACK_MS = 5 * 60_000
+
+/**
+ * Whether the PC's clock is behind: a reset further away than its window is
+ * long (a 5-hour reset 22 hours off) cannot happen with a right clock. Seen
+ * on 14/12/2026, when the PC woke with its clock about 18 hours behind until
+ * Windows set it right. The reset times themselves come from Claude and stay
+ * right; only countdowns and "% of week gone" (worked out from the PC's
+ * clock) go wrong.
+ */
+export function isClockBehind(p: Pace | null | undefined, now: number): boolean {
+  const tooFar = (w: UsageWindow | undefined, kind: string) =>
+    !!w && parseMs(w.resetsAt) - now > (WINDOW_MS[kind] ?? Infinity) + CLOCK_SLACK_MS
+  return tooFar(p?.fiveHour, 'five_hour') || tooFar(p?.week, 'seven_day')
+}
+
+/** Whether the week's use runs AHEAD_BY points or more ahead of the clock; never while the clock is behind. */
 export function isAheadOfPace(p: Pace | null | undefined, now: number): boolean {
+  if (isClockBehind(p, now)) return false
   const through = throughPct(p?.week?.resetsAt, 'seven_day', now)
   return p?.week !== undefined && through !== undefined && p.week.pct - through >= AHEAD_BY
 }
@@ -205,9 +230,7 @@ export type Lock = {
   until: string
   /** How far through the locked window the clock is, for the red bar. */
   waitPct: number
-  /** The footer's left side: "Week countdown" or "5-hour countdown". */
-  barLabel: string
-  /** The footer's right side: the other window, "5-hour window 19% · resets in 20m". */
+  /** The footer, right-aligned: the other window, "5-hour window 19% · resets in 20m". */
   other?: string
 }
 
@@ -218,19 +241,21 @@ export function lockState(p: Pace | null | undefined, now: number): Lock | undef
   if (!kind || !p) return undefined
   const w = (kind === 'seven_day' ? p.week : p.fiveHour) as UsageWindow
   const reset = parseMs(w.resetsAt)
+  // With the PC's clock behind, countdowns are wrong: show the reset time alone.
+  const isBehind = isClockBehind(p, now)
   const otherW = kind === 'seven_day' ? p.fiveHour : p.week
-  const otherUntil = otherW ? untilText(otherW.resetsAt, now) : undefined
+  const otherUntil = otherW && !isBehind ? untilText(otherW.resetsAt, now) : undefined
   const other = otherW
     ? `${kind === 'seven_day' ? '5-hour' : 'Week'} window ${otherW.pct}%` + (otherUntil ? ` · resets in ${otherUntil}` : '')
     : undefined
-  const until = countdownText(reset, now)
+  const at = clockText(reset, now)
+  const until = isBehind ? at : countdownText(reset, now)
   return {
     kind,
     title: kind === 'seven_day' ? 'Weekly limit reached' : '5-hour limit reached',
-    back: `Back at ${clockText(reset, now)} · ${until} to go`,
+    back: isBehind ? `Back at ${at} · PC clock is behind` : `Back at ${at} · ${until} to go`,
     until,
-    waitPct: throughPct(w.resetsAt, kind, now) ?? 0,
-    barLabel: kind === 'seven_day' ? 'Week countdown' : '5-hour countdown',
+    waitPct: isBehind ? 0 : (throughPct(w.resetsAt, kind, now) ?? 0),
     ...(other ? { other } : {}),
   }
 }
@@ -272,17 +297,19 @@ export function paceAlert(p: Pace | null | undefined, now: number): string | und
 export const METER_MIN = 12
 // Cells the rest of a row needs beside the meter: the label, the gaps, the
 // figure, the week-gone column, the reset slots and the gear button with its gap.
-export const METER_RESERVED = 66
+export const METER_RESERVED = 68
 // The figure's slot: wide enough for "100%", right-aligned so the % signs
 // line up and the grey details after it start in the same column.
 export const FIGURE_CELLS = 4
 // The week-gone column, wide enough for "100% of week gone". Every meter row
 // keeps it (the 5-hour row empty), so all meters are the same length.
 export const PACE_CELLS = 17
-// The reset at the right edge, in two slots (0.13.2): the countdown, wide
-// enough for "23h 59m" and right-aligned, then the clock time, wide enough for
-// "Sun 12:00 pm" and left-aligned, with the dot between them.
-export const COUNTDOWN_CELLS = 7
+// The reset at the right edge, in two slots (0.13.2): the countdown,
+// right-aligned, then the clock time, wide enough for "Sun 12:00 pm" and
+// left-aligned, with the dot between them. 0.14.0: 7 → 9 cells. The desktop
+// app draws text in a proportional, semibold face, so "22h 47m" (7 characters)
+// is wider than 7 cells there and wrapped onto two rows; 9 leaves room.
+export const COUNTDOWN_CELLS = 9
 export const CLOCK_CELLS = 12
 // Space between the meter rows (or the locked card) and the gear button.
 export const GEAR_GAP = 3
@@ -311,11 +338,12 @@ export type Meter = { pct: number; pace?: number; fill: Tone; over: Tone }
 export type BandRow = { label: string; bar?: Meter; parts: BandPart[]; middle?: BandPart[]; reset?: BandPart[] }
 
 /** A bold "4h 10m" and a grey "8:00 pm" (or "Sun 8:00 pm"), or nothing without a reset time. */
-function resetParts(resetsAt: string | undefined, now: number): BandPart[] {
+function resetParts(resetsAt: string | undefined, now: number, isBehind = false): BandPart[] {
   const until = untilText(resetsAt, now)
   if (!until) return []
   return [
-    { text: until, tone: 'plain', bold: true },
+    // With the PC's clock behind, the countdown would be wrong: a grey dash.
+    isBehind ? { text: '–', tone: 'dim' } : { text: until, tone: 'plain', bold: true },
     { text: clockText(parseMs(resetsAt), now), tone: 'dim' },
   ]
 }
@@ -335,9 +363,11 @@ export function meterShares(m: Meter, minShare = 0): { fill: number; over: numbe
 /** The band's rows: usage (always, once there is a reading), then the context watch. */
 export function bandRows(p: Pace | null | undefined, tokens: number | null | undefined, now: number): BandRow[] {
   const rows: BandRow[] = []
+  const isBehind = isClockBehind(p, now)
   if (p) {
     if (p.week) {
-      const through = throughPct(p.week.resetsAt, 'seven_day', now)
+      // "% of week gone" comes from the PC's clock: left out while it is behind.
+      const through = isBehind ? undefined : throughPct(p.week.resetsAt, 'seven_day', now)
       // Ahead of pace, the whole Week bar and its figure turn amber (0.13.0);
       // no pace words: "% of week gone" beside the figure says the rest.
       const tone: Tone = isAheadOfPace(p, now) ? 'warn' : 'plain'
@@ -346,7 +376,7 @@ export function bandRows(p: Pace | null | undefined, tokens: number | null | und
         bar: { pct: p.week.pct, fill: tone, over: tone },
         parts: [{ text: `${p.week.pct}%`, tone }],
         middle: through === undefined ? [] : [{ text: `${through}% of week gone`, tone: 'dim' }],
-        reset: resetParts(p.week.resetsAt, now),
+        reset: resetParts(p.week.resetsAt, now, isBehind),
       })
     }
     if (p.fiveHour) {
@@ -357,24 +387,27 @@ export function bandRows(p: Pace | null | undefined, tokens: number | null | und
         bar: { pct: p.fiveHour.pct, fill: tone, over: tone },
         parts: [{ text: `${p.fiveHour.pct}%`, tone }],
         middle: [],
-        reset: resetParts(p.fiveHour.resetsAt, now),
+        reset: resetParts(p.fiveHour.resetsAt, now, isBehind),
       })
     }
   }
+  if (isBehind) {
+    rows.push({
+      label: 'Clock',
+      parts: [
+        { text: 'PC clock is behind', tone: 'warn' },
+        { text: 'countdowns are hidden until Windows sets it right.', tone: 'dim' },
+      ],
+    })
+  }
   // The early mark is decided at turn end; here any stored reading shows.
+  // One wording at either mark (0.14.0).
   if (typeof tokens === 'number' && contextWarning(tokens, true)) {
-    const k = Math.round(tokens / 1000)
     rows.push({
       label: 'Context',
       parts: [
-        { text: `${k}k tokens`, tone: 'warn' },
-        {
-          text:
-            tokens < CONTEXT_WARN_AT
-              ? 'next task unrelated? /clear or start fresh; otherwise write a handover first.'
-              : 'a good time to write a handover and start fresh.',
-          tone: 'dim',
-        },
+        { text: `${Math.round(tokens / 1000)}k tokens`, tone: 'warn' },
+        { text: CONTEXT_ADVICE, tone: 'dim' },
       ],
     })
   }
@@ -875,6 +908,66 @@ export function savingsLines(title: string, all: Savings): string[] {
   ]
 }
 
+// ---------- the pane's figures (0.14.0) ----------
+
+/** One usage row in the pane: a meter like the band's, with a grey line under it. */
+export type PaneUsage = { label: string; pct: number; tone: Tone; detail: string }
+
+/** The pane's Week and 5-hour rows, coloured as the band colours them; red while locked. */
+export function paneUsage(p: Pace | null | undefined, now: number): PaneUsage[] {
+  if (!p) return []
+  const isBehind = isClockBehind(p, now)
+  const lock = lockState(p, now)
+  const resetText = (w: UsageWindow) => {
+    if (!w.resetsAt) return ''
+    const at = clockText(parseMs(w.resetsAt), now)
+    return isBehind ? `resets ${at}` : `resets ${at}, in ${untilText(w.resetsAt, now)}`
+  }
+  const out: PaneUsage[] = []
+  if (p.week) {
+    const through = isBehind ? undefined : throughPct(p.week.resetsAt, 'seven_day', now)
+    out.push({
+      label: 'Week',
+      pct: p.week.pct,
+      tone: lock?.kind === 'seven_day' ? 'error' : isAheadOfPace(p, now) ? 'warn' : 'plain',
+      detail:
+        lock?.kind === 'seven_day'
+          ? lock.back
+          : [through === undefined ? '' : `${through}% of week gone`, resetText(p.week)].filter(Boolean).join(' · '),
+    })
+  }
+  if (p.fiveHour) {
+    out.push({
+      label: '5-hour',
+      pct: p.fiveHour.pct,
+      tone: lock?.kind === 'five_hour' ? 'error' : p.fiveHour.pct >= FIVE_HOUR_ALERT ? 'warn' : 'plain',
+      detail: lock?.kind === 'five_hour' ? lock.back : resetText(p.fiveHour),
+    })
+  }
+  return out
+}
+
+/** One cell of the savings table: tokens, or a count for savers that move work rather than cut text. */
+export function savedCell(id: string, t: Tally | undefined): string {
+  if (!t?.count) return '–'
+  if (id === 'effort') return `${t.count} ${t.count === 1 ? 'reply' : 'replies'}`
+  if (id === 'subagents') return `${t.count} ${t.count === 1 ? 'helper' : 'helpers'}`
+  return `${fmt(t.tokens)} tokens`
+}
+
+/** The savings table: a row per saver that has acted in either column, then the token total. */
+export function savingsTable(session: Savings, totals: Savings): { name: string; session: string; all: string }[] {
+  const rows = FEATURES.filter(f => session[f.id]?.count || totals[f.id]?.count).map(f => ({
+    name: f.name,
+    session: savedCell(f.id, session[f.id]),
+    all: savedCell(f.id, totals[f.id]),
+  }))
+  if (rows.length === 0) return []
+  const sum = (all: Savings) => FEATURES.reduce((n, f) => n + (all[f.id]?.tokens ?? 0), 0)
+  const total = (all: Savings) => (sum(all) > 0 ? `~${fmt(sum(all))} tokens` : '–')
+  return [...rows, { name: 'Total', session: total(session), all: total(totals) }]
+}
+
 export const register: Register = on => {
   // Whether the band's clock loop is running in this copy of the module.
   let isTicking = false
@@ -1054,7 +1147,7 @@ export const register: Register = on => {
         </Box>
         {drawMeter(row.bar as Meter)}
         <Box width={FIGURE_CELLS} flexShrink={0} flexDirection="row" justifyContent="flex-end">
-          <Text {...toneProps(row.parts[0]?.tone ?? 'plain')} bold>
+          <Text {...toneProps(row.parts[0]?.tone ?? 'plain')} bold tabular>
             {row.parts[0]?.text ?? ''}
           </Text>
         </Box>
@@ -1066,7 +1159,7 @@ export const register: Register = on => {
             dots and weekdays line up from row to row. */}
         <Box width={COUNTDOWN_CELLS} flexShrink={0} flexDirection="row" justifyContent="flex-end">
           {row.reset?.[0] ? (
-            <Text {...toneProps(row.reset[0].tone)} bold={row.reset[0].bold === true}>
+            <Text {...toneProps(row.reset[0].tone)} bold={row.reset[0].bold === true} tabular>
               {row.reset[0].text}
             </Text>
           ) : null}
@@ -1116,6 +1209,9 @@ export const register: Register = on => {
     // bar, and a grey footer. The countdown ticks from the PC's clock; the
     // figures wait for the next reading. No padlock: the band has no icons, and
     // symbol characters drew at the wrong width in 0.9.0.
+    // 0.14.0: the footer keeps only the other window (right-aligned); its
+    // "5-hour countdown" label repeated the title. The Context line is left
+    // out while locked: no work can happen until the reset.
     if (lock) {
       return (
         <Box flexDirection="column" rowGap="xs">
@@ -1128,21 +1224,21 @@ export const register: Register = on => {
                   </Text>
                   <Text dimColor>{lock.back}</Text>
                 </Box>
-                <Text bold size="title">
+                <Text bold size="title" tabular>
                   {lock.until}
                 </Text>
               </Box>
               <Box key="lock-bar" flexDirection="row">
                 {drawMeter({ pct: lock.waitPct, fill: 'error', over: 'error' }, 'lock-meter')}
               </Box>
-              <Box key="lock-foot" flexDirection="row" justifyContent="space-between" gap={1}>
-                <Text dimColor>{lock.barLabel}</Text>
-                {lock.other ? <Text dimColor>{lock.other}</Text> : null}
-              </Box>
+              {lock.other ? (
+                <Box key="lock-foot" flexDirection="row" justifyContent="flex-end">
+                  <Text dimColor>{lock.other}</Text>
+                </Box>
+              ) : null}
             </Box>
             {openButton()}
           </Box>
-          {lineRows.map(drawRow)}
         </Box>
       )
     }
@@ -1307,55 +1403,144 @@ export const register: Register = on => {
     return { result: m.wrap(text) as typeof ran.result }
   }).catch(($, e, next) => next(e))
 
+  // The switchboard pane (0.14.0 refresh): usage meters like the band's, the
+  // switches in two groups with what each does, and savings as a table.
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button } = $.ui.resolve(e)
     const isSet = await read($, switches)
-    const now = await read($, session)
-    const p = (await isOn($, 'pacer')) ? await read($, pace) : null
-    const paceText = p ? paceLine(p, await $.clock.now()) : undefined
+    const mine = await read($, session)
+    const raw = (await isOn($, 'pacer')) ? await read($, pace) : null
+    // Reading the tick keeps the pane's countdowns live, like the band's.
+    await read($, tick)
+    const now = raw ? await $.clock.now() : 0
+    const usage = paneUsage(freshen(raw, now), now)
     // All-sessions totals; the pane still draws if they cannot be read.
     let totals: Savings = {}
     try {
       totals = ((await $.store.get(STORE_TOTALS)) ?? {}) as Savings
     } catch {}
+    const table = savingsTable(mine, totals)
+    const built = FEATURES.filter(f => f.isBuilt)
+    const onCount = built.filter(f => isSetIn(isSet, f.id)).length
+    const colour = (tone: Tone) =>
+      tone === 'warn' ? BAR_COLOURS.warn : tone === 'error' ? BAR_COLOURS.error : BAR_COLOURS.fill
+    const toneText = (tone: Tone) =>
+      tone === 'warn' ? { color: 'warning' } : tone === 'error' ? { color: 'error' } : {}
+
+    const heading = (text: string, aside?: string) => (
+      <Box key={`h-${text}`} flexDirection="row" justifyContent="space-between">
+        <Text bold size="heading">
+          {text}
+        </Text>
+        {aside ? <Text dimColor>{aside}</Text> : null}
+      </Box>
+    )
+    const meter = (u: PaneUsage) => {
+      const share = meterShares({ pct: u.pct, fill: u.tone, over: u.tone }, 3)
+      return (
+        <Box key={`u-${u.label}`} flexDirection="column">
+          <Box flexDirection="row" alignItems="center" gap={1}>
+            <Box width={7} flexShrink={0}>
+              <Text dimColor>{u.label}</Text>
+            </Box>
+            <Box flexGrow={1} minWidth={METER_MIN} height={1} flexDirection="row" alignItems="center">
+              <Box flexGrow={1} height={BAR_HEIGHT} flexDirection="row" backgroundColor={BAR_COLOURS.track}>
+                <Box width={0} height={BAR_HEIGHT} flexGrow={share.fill} backgroundColor={colour(u.tone)} />
+                <Box width={0} height={BAR_HEIGHT} flexGrow={share.empty} />
+              </Box>
+            </Box>
+            <Box width={FIGURE_CELLS + 1} flexShrink={0} flexDirection="row" justifyContent="flex-end">
+              <Text bold tabular {...toneText(u.tone)}>
+                {`${u.pct}%`}
+              </Text>
+            </Box>
+          </Box>
+          {u.detail ? (
+            <Box paddingLeft={8}>
+              <Text dimColor size="footnote">
+                {u.detail}
+              </Text>
+            </Box>
+          ) : null}
+        </Box>
+      )
+    }
+    const saver = (f: Feature) => {
+      const isOnNow = isSetIn(isSet, f.id)
+      return (
+        <Box key={`f-${f.id}`} flexDirection="row" gap={1} alignItems="flex-start">
+          <Box width={5} flexShrink={0}>
+            <Button key={`switch-${f.id}`} variant={isOnNow ? 'primary' : 'secondary'} onPress={() => toggle($, f.id)}>
+              {isOnNow ? 'On ' : 'Off'}
+            </Button>
+          </Box>
+          <Box flexDirection="column" flexShrink={1}>
+            <Text bold={isOnNow} dimColor={!isOnNow}>
+              {f.name}
+            </Text>
+            <Text dimColor size="footnote">
+              {f.note}
+            </Text>
+          </Box>
+        </Box>
+      )
+    }
+    const tableRow = (r: { name: string; session: string; all: string }, isHead = false) => {
+      const isTotal = r.name === 'Total'
+      return (
+        <Box key={`t-${r.name}`} flexDirection="row" gap={1}>
+          <Box flexGrow={1} flexShrink={1}>
+            <Text dimColor={isHead} bold={isTotal}>
+              {r.name}
+            </Text>
+          </Box>
+          <Box width={14} flexShrink={0} flexDirection="row" justifyContent="flex-end">
+            <Text dimColor={isHead} bold={isTotal} tabular>
+              {r.session}
+            </Text>
+          </Box>
+          <Box width={14} flexShrink={0} flexDirection="row" justifyContent="flex-end">
+            <Text dimColor={isHead} bold={isTotal} tabular>
+              {r.all}
+            </Text>
+          </Box>
+        </Box>
+      )
+    }
 
     return (
       <Box flexDirection="column" gap={1}>
-        <Box flexDirection="column">
-          <Text bold>Switches</Text>
-          {FEATURES.map(f =>
-            f.isBuilt ? (
-              <Box flexDirection="row" gap={1}>
-                <Button
-                  key={`switch-${f.id}`}
-                  variant={isSetIn(isSet, f.id) ? 'primary' : 'secondary'}
-                  onPress={() => toggle($, f.id)}
-                >
-                  {isSetIn(isSet, f.id) ? 'On ' : 'Off'}
-                </Button>
-                <Text>{f.name}</Text>
-              </Box>
-            ) : (
-              <Text dimColor>
-                {'  '}- {f.name}: {f.note}
-              </Text>
-            ),
+        {usage.length ? (
+          <Box key="usage" flexDirection="column" rowGap="xs">
+            {heading('Usage')}
+            {usage.map(meter)}
+          </Box>
+        ) : null}
+        <Box key="save" flexDirection="column" rowGap="xs">
+          {heading('Saving tokens', `${onCount} of ${built.length} switches on`)}
+          {built.filter(f => f.group === 'save').map(saver)}
+        </Box>
+        <Box key="watch" flexDirection="column" rowGap="xs">
+          {heading('Watching usage')}
+          {built.filter(f => f.group === 'watch').map(saver)}
+        </Box>
+        <Box key="saved" flexDirection="column" rowGap="xs">
+          {heading('Saved')}
+          {table.length ? (
+            <Box flexDirection="column">
+              {tableRow({ name: '', session: 'This session', all: 'All sessions' }, true)}
+              {table.map(r => tableRow(r))}
+            </Box>
+          ) : (
+            <Text dimColor>Nothing saved yet.</Text>
           )}
         </Box>
-        {(paceText ? [paceText] : []).map(t => (
-          <Text key="pace">{t}</Text>
-        ))}
-        <Box flexDirection="column">
-          {savingsLines('This session', now).map(line => (
-            <Text>{line}</Text>
-          ))}
-        </Box>
-        <Box flexDirection="column">
-          {savingsLines('All sessions', totals).map(line => (
-            <Text>{line}</Text>
-          ))}
-        </Box>
-        <Text dimColor>Figures are estimates of tokens kept out of the conversation.</Text>
+        <Text dimColor size="footnote">
+          {[
+            'Figures are estimates of tokens kept out of the conversation.',
+            ...FEATURES.filter(f => !f.isBuilt).map(f => `${f.name}: ${f.note.replace(/\.$/, '').toLowerCase()}.`),
+          ].join(' ')}
+        </Text>
       </Box>
     )
   })

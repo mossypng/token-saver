@@ -1,5 +1,16 @@
 # token-saver changelog
 
+## 0.14.0 (14/12/2026)
+The switchboard pane is refreshed, the Context line has one wording, the locked card is simpler, and two display glitches are fixed.
+- Band: the Context line always reads "a good time to write a handover and start fresh." Why: one clear message; the 150k "next task unrelated?" wording was a second thing to read. The marks are unchanged (250k, or 150k when the week is ahead of pace).
+- Band: the Context line is hidden in the red locked state. Why: no work can happen until the reset, so it is not relevant there.
+- Band: the locked card's footer drops its "Week countdown" / "5-hour countdown" label, which repeated the title. The other window's figure stays, right-aligned. `Lock.barLabel` is removed.
+- Fix: the countdown slot is 9 cells, up from 7 (METER_RESERVED 66 → 68). Why: "22h 47m" wrapped onto two rows in the desktop app, which draws text in a proportional semibold face, so 7 characters were wider than 7 cells. Figures and countdowns now use tabular (even-width) digits.
+- Fix: a PC clock that is behind is detected (new `isClockBehind`): a reset further off than its window is long (a 5-hour reset 22h 47m away) cannot happen with a right clock. Cause, from the Windows System log (Kernel-General event 1): on 14/12/2026 at 5:51 pm Windows moved the clock forward about 18 hours, from 13/12/2026 11:54 pm; the clock had stood still while the PC was off. While the clock is behind, countdowns show a grey dash, "% of week gone" is left out, the Week is never called ahead of pace, the locked card shows the reset time instead of a countdown, and a "Clock" line says "PC clock is behind". Reset times come from Claude and are still shown.
+- Pane: refreshed. A Usage section with meters coloured as the band's (red while locked) and a grey line under each (week gone, reset time and countdown); the switches in two groups, "Saving tokens" (with "7 of 7 switches on") and "Watching usage", each with its note under it in grey; savings as a table, This session beside All sessions, with a token total; Cache clock moves to the footnote. The pane's countdowns tick with the band's clock.
+- New exported helpers for the pane: `paneUsage`, `savedCell`, `savingsTable`. `CONTEXT_ADVICE` holds the Context wording.
+- Tests: expectations follow the new wording, the wider countdown and the locked card; new checks for the clock-behind detection, the pane's usage rows, the savings table and the pane's groups. 45 in all.
+
 ## 0.13.2 (13/12/2026)
 - Band: the reset at the right end is now two fixed slots, the countdown right-aligned ("6d 22h", "3h 52m") and the clock time left-aligned ("Sun 8:00 pm", "Mon 1:00 am"), with the dot between them. Why: the hours, minutes, dots and weekdays did not line up from row to row, because each row's reset was right-aligned as one piece.
 - Band: more space before the gear button (GEAR_GAP, 3 cells), beside the meter rows and the locked card.

@@ -33,13 +33,16 @@ import {
   freshen,
   lockState,
   nextTickDelay,
+  isClockBehind,
+  paneUsage,
+  savingsTable,
 } from './register'
 
 test('the context watch warns from 250k tokens', async () => {
   expect(contextWarning(undefined)).toBe(undefined)
   expect(contextWarning(249_999)).toBe(undefined)
   expect(contextWarning(250_000)).toBe(
-    'Context is 250k tokens: a good time to write a handover and start a fresh session.',
+    'Context is 250k tokens: a good time to write a handover and start fresh.',
   )
   expect(contextWarning(312_400)?.startsWith('Context is 312k tokens')).toBe(true)
 })
@@ -463,8 +466,10 @@ test('the browser tool call gets scale 0.5 and the saving is counted', async ($,
   expect(seenScale).toBe(0.5)
 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  const line = await ui.find({ type: 'Text', text: /This session: about/ })
-  expect(line !== undefined).toBe(true)
+  // 0.14.0: savings are a table; the screenshot saver has a row with tokens in both columns.
+  const row = await ui.find({ type: 'Text', text: 'Half-size browser screenshots' })
+  expect(row !== undefined).toBe(true)
+  expect((await ui.findAll({ type: 'Text', text: /tokens$/ })).length >= 2).toBe(true)
   await ui.unmount()
 })
 
@@ -488,10 +493,11 @@ const iso = (ms: number) => new Date(ms).toISOString()
 
 test('the context mark drops to 150k only when the week is ahead of pace', async () => {
   expect(contextWarning(160_000)).toBe(undefined)
-  expect(contextWarning(160_000, true)?.includes('ahead of pace')).toBe(true)
+  // One wording at either mark (0.14.0).
+  expect(contextWarning(160_000, true)).toBe('Context is 160k tokens: a good time to write a handover and start fresh.')
   expect(contextWarning(149_999, true)).toBe(undefined)
   expect(contextWarning(260_000, true)).toBe(
-    'Context is 260k tokens: a good time to write a handover and start a fresh session.',
+    'Context is 260k tokens: a good time to write a handover and start fresh.',
   )
 })
 
@@ -532,7 +538,7 @@ test('the band shows the pacer and the early context warning together', async ($
   expect(r.usage?.startsWith('Week 80% 50% of week gone 3d 12h · ')).toBe(true)
   expect(r.fiveHour?.startsWith('5-hour 10% 4h')).toBe(true)
   expect(r.warn).toBe(
-    'Context 180k tokens · next task unrelated? /clear or start fresh; otherwise write a handover first.',
+    'Context 180k tokens · a good time to write a handover and start fresh.',
   )
   expect(r.usageCalls).toBe(1)
   expect(r.modelCalls).toBe(0)
@@ -602,8 +608,8 @@ test('a meter splits its track into fill, fill past pace, and empty', async () =
 test('the meter stretches over the spare width, never under 12 cells', async () => {
   expect(meterCells(undefined)).toBe(12)
   expect(meterCells(50)).toBe(12)
-  expect(meterCells(96)).toBe(30)
-  expect(meterCells(200)).toBe(134)
+  expect(meterCells(96)).toBe(28)
+  expect(meterCells(200)).toBe(132)
 })
 
 test('the band puts warning colour only on what needs attention', async () => {
@@ -677,12 +683,11 @@ test('a limit at 100% locks the band until its reset; the week comes first', asy
     back: 'Back at 8:00 pm · 4h 10m to go',
     until: '4h 10m',
     waitPct: 98,
-    barLabel: 'Week countdown',
     other: '5-hour window 19% · resets in 20m',
   })
-  const five = lockState({ week: { pct: 40, resetsAt: iso(RESET) }, fiveHour: { pct: 100, resetsAt: iso(now + 20 * 60_000) } }, now)
+  // The week resets within 7 days of now (further off would mean the PC clock is behind).
+  const five = lockState({ week: { pct: 40, resetsAt: iso(local(19, 20)) }, fiveHour: { pct: 100, resetsAt: iso(now + 20 * 60_000) } }, now)
   expect(five?.title).toBe('5-hour limit reached')
-  expect(five?.barLabel).toBe('5-hour countdown')
   expect(five?.other?.startsWith('Week window 40% · resets in ')).toBe(true)
   // Under 100%, or past the reset, nothing is locked.
   expect(lockState({ week: { pct: 99, resetsAt: iso(RESET) } }, now)).toBe(undefined)
@@ -694,16 +699,91 @@ test('a limit at 100% locks the band until its reset; the week comes first', asy
 
 test('the locked band shows the limit, when it is back, and the countdown', async ($, on) => {
   const now = Date.now()
-  const r = await bandAfterTurn($, on, 100_000, [
+  // 300k tokens: past the context mark, but the Context line stays hidden while locked (0.14.0).
+  const r = await bandAfterTurn($, on, 300_000, [
     { kind: 'seven_day', percentUsed: 100, resetsAt: new Date(now + 4 * H + 10 * 60_000 + 30_000).toISOString() },
     { kind: 'five_hour', percentUsed: 19, resetsAt: new Date(now + 20 * 60_000 + 30_000).toISOString() },
   ])
   expect(r.texts.includes('Weekly limit reached')).toBe(true)
   expect(r.texts.some(t => t.startsWith('Back at ') && t.endsWith(' · 4h 11m to go'))).toBe(true)
   expect(r.texts.includes('4h 11m')).toBe(true)
-  expect(r.texts.includes('Week countdown')).toBe(true)
+  // The footer's countdown label is gone (0.14.0); the other window stays.
+  expect(r.texts.includes('Week countdown')).toBe(false)
+  expect(r.warn).toBe(undefined)
   expect(r.texts.some(t => t.startsWith('5-hour window 19% · resets in 2'))).toBe(true)
   // The normal rows give way to the locked block; the gear stays.
   expect(r.usage).toBe(undefined)
   expect(r.buttons).toEqual([OPEN_ICON])
+})
+
+// ---------- 0.14.0: PC clock behind, pane refresh ----------
+
+test('a reset further off than its window means the PC clock is behind', async () => {
+  // Seen on 14/12/2026: a 5-hour reset 22h 47m away, with the PC clock about 18 hours behind.
+  const now = local(13, 23, 53)
+  const behind = {
+    week: { pct: 14, resetsAt: iso(RESET) },
+    fiveHour: { pct: 5, resetsAt: iso(local(14, 22, 40)) },
+  }
+  expect(isClockBehind(behind, now)).toBe(true)
+  expect(isClockBehind({ fiveHour: { pct: 5, resetsAt: iso(now + 4 * H) } }, now)).toBe(false)
+  expect(isClockBehind({ week: { pct: 5, resetsAt: iso(now + 7 * 24 * H + 60_000) } }, now)).toBe(false)
+  expect(isClockBehind(null, now)).toBe(false)
+  // No pace verdict from a wrong clock: the Week stays grey.
+  expect(isAheadOfPace(behind, now)).toBe(false)
+  const rows = bandRows(behind, null, now)
+  expect(rows.map(r => r.label)).toEqual(['Week', '5-hour', 'Clock'])
+  // Countdowns and "% of week gone" give way; the reset times (from Claude) stay.
+  expect(rows[0].middle).toEqual([])
+  expect(rows[1].reset?.map(x => x.text)).toEqual(['–', 'Mon 10:40 pm'])
+  expect(rows[2].parts[0]).toEqual({ text: 'PC clock is behind', tone: 'warn' })
+  // Locked with the clock behind: the reset time, not a countdown.
+  const lock = lockState({ fiveHour: { pct: 100, resetsAt: iso(local(14, 22, 40)) } }, now)
+  expect(lock?.until).toBe('Mon 10:40 pm')
+  expect(lock?.back).toBe('Back at Mon 10:40 pm · PC clock is behind')
+})
+
+test('the pane colours its meters as the band does, and red while locked', async () => {
+  const now = local(13, 15, 50)
+  const p = { week: { pct: 60, resetsAt: iso(local(16, 20)) }, fiveHour: { pct: 80, resetsAt: iso(now + 2 * H) } }
+  const rows = paneUsage(p, now)
+  expect(rows.map(r => [r.label, r.tone])).toEqual([['Week', 'warn'], ['5-hour', 'warn']])
+  expect(rows[0].detail).toBe('55% of week gone · resets Wed 8:00 pm, in 3d 4h')
+  expect(rows[1].detail).toBe('resets 5:50 pm, in 2h 0m')
+  const locked = paneUsage({ week: { pct: 10, resetsAt: iso(local(19, 20)) }, fiveHour: { pct: 100, resetsAt: iso(now + 2 * H) } }, now)
+  expect(locked[0].tone).toBe('plain')
+  expect(locked[1]).toEqual({ label: '5-hour', pct: 100, tone: 'error', detail: 'Back at 5:50 pm · 2h 0m to go' })
+  expect(paneUsage(null, now)).toEqual([])
+})
+
+test('the savings table has a row per saver used, and a token total', async () => {
+  const mine = { bash: { count: 1, tokens: 394, estimated: 1 } }
+  const all = {
+    bash: { count: 3, tokens: 1200, estimated: 3 },
+    effort: { count: 2, tokens: 0, estimated: 0, byModel: { low: 2 } },
+  }
+  expect(savingsTable(mine, all)).toEqual([
+    { name: 'Effort optimiser', session: '–', all: '2 replies' },
+    { name: 'Bash output tidier', session: '394 tokens', all: '1,200 tokens' },
+    { name: 'Total', session: '~394 tokens', all: '~1,200 tokens' },
+  ])
+  expect(savingsTable({}, {})).toEqual([])
+})
+
+test('the pane groups the switches and says how many are on', async ($, on) => {
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const texts = (await ui.findAll({ type: 'Text' })).map(t => t.text ?? '')
+  expect(texts.includes('Saving tokens')).toBe(true)
+  expect(texts.includes('Watching usage')).toBe(true)
+  expect(texts.includes('7 of 7 switches on')).toBe(true)
+  expect(texts.includes('Nothing saved yet.')).toBe(true)
+  // Each switch has its note under it.
+  expect(texts.includes('Lowers thinking effort for simple questions; never raises it.')).toBe(true)
+  expect(texts.some(t => t.includes('Cache clock: handled by cache-tax.'))).toBe(true)
+  // No reading yet: no Usage section.
+  expect(texts.includes('Usage')).toBe(false)
+  await ui.unmount()
 })
