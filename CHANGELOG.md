@@ -1,5 +1,9 @@
 # token-saver changelog
 
+## 0.15.1 (17/12/2026)
+- Fix: a chat left open now picks up a usage reading another chat saved. Why: seen after installing 0.15.0, old chats showed the gear alone or the Cache line alone, with no Week or 5-hour lines. No reply had finished under 0.15.0 yet, so no reading was stored (`pace-1`), and a chat read the stored reading only once, when it opened. Now, while a chat has no reading of its own, each tick of the band's clock (at most a minute apart) looks at the stored one again (`adoptStoredPace`). It is a local read of the mod's own store; nothing is asked of Claude.
+- Tests: an opened chat with nothing stored shows usage within a minute of another chat storing a reading; and a guard that showing and running the band and pane (session start, a turn's end, an hour of clock ticks with the cache going cold, both surfaces) makes no model call, no fork and no token count. The only model calls in the mod are the input router's (while its switch is on) and keepwarm's pings (only once armed). 54 in all.
+
 ## 0.15.0 (17/12/2026)
 cache-tax is folded in: the cold-send guard, `/keepwarm` and `/cache-tax` are now part of token-saver, and the band shows the cache state. Why: both mods are about using fewer tokens, and two bands above the prompt were one too many.
 - New: `hooks/cache-tax.ts` and `hooks/status-icons.ts`, copied from cache-tax 2.5.1 by Karan Bansal (MIT, upstream commit e9446e0, the copy reviewed on 11/12/2026). Its licence is kept as `LICENSE-cache-tax` and credited in the README. Every change from upstream is marked "token-saver:" in the code:

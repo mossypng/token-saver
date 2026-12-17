@@ -1,4 +1,4 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 
 import {
   OPEN_ICON,
@@ -954,4 +954,74 @@ test('each fresh reading is stored for the next chat to open with', async ($, on
     week: { pct: 40, resetsAt: LIMITS[0].resetsAt },
     fiveHour: { pct: 31, resetsAt: LIMITS[1].resetsAt },
   })
+})
+
+test('a chat left open picks up a reading another chat saves, on the band\'s next tick', async ($, on) => {
+  const clock = mock.clock(on, { now: Date.parse('2026-12-17T10:00:00Z') })
+  const stored = cacheGuardEngine(on, { clock: true })
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('ui.render', ($, e) => {
+    const { Text } = $.ui.resolve(e)
+    return <Text>engine row</Text>
+  })
+  const band = async () => {
+    const ui = await $.ui.mount({
+      plugin: 'token-saver',
+      component: 'AbovePrompt',
+      surface: 'desktop',
+      props: { hasSurvey: false, bodyColumns: 100 },
+    } as never)
+    const texts = (await ui.findAll({ type: 'Text' })).map(t => t.text ?? '')
+    await ui.unmount()
+    return texts
+  }
+  // Opened with nothing stored: no usage rows.
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  expect((await band()).includes('Week')).toBe(false)
+  // Another chat gets a reply and stores its reading; within a minute this one shows it.
+  stored.set('pace-1', { week: { pct: 40, resetsAt: LIMITS[0].resetsAt } })
+  await clock.advance(61_000)
+  const texts = await band()
+  expect(texts.includes('Week')).toBe(true)
+  expect(texts.includes('40%')).toBe(true)
+})
+
+test('showing and running the band asks Claude nothing: no model call, no fork, no token count', async ($, on) => {
+  const clock = mock.clock(on, { now: Date.parse('2026-12-17T10:00:00Z') })
+  const stored = cacheGuardEngine(on, { clock: true, usage: true })
+  stored.set('pace-1', { week: { pct: 40, resetsAt: LIMITS[0].resetsAt } })
+  const calls = { model: 0, fork: 0, breakdown: 0 }
+  on('model.complete', () => {
+    calls.model++
+    return { value: { isAnswered: true, text: '', usage: {} } } as never
+  })
+  on('model.fork', () => {
+    calls.fork++
+    return { value: {} } as never
+  })
+  on('session.usage', (_, e) => {
+    if ((e as { breakdown?: unknown }).breakdown !== undefined) calls.breakdown++
+    return { value: { startedAt: 0, context: { tokens: 300_000, window: 1_000_000 }, rateLimits: LIMITS } } as never
+  })
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('turn.complete', () => ({ text: '' }) as never)
+  on('ui.render', ($, e) => {
+    const { Text } = $.ui.resolve(e)
+    return <Text>engine row</Text>
+  })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ plugin: 'token-saver', component: 'AbovePrompt', surface, props: { hasSurvey: false, bodyColumns: 100 } } as never)
+    await ui.unmount()
+    const pane = await $.ui.mount({ ...PANE, surface })
+    await pane.unmount()
+  }
+  await $.turn.complete({ turnId: 't1', reason: 'end_turn', text: '', answer: '' } as never)
+  // An hour and more of the band's clock ticking, the cache going cold on the way.
+  await clock.advance(65 * 60_000)
+  const ui = await $.ui.mount({ plugin: 'token-saver', component: 'AbovePrompt', surface: 'desktop', props: { hasSurvey: false, bodyColumns: 100 } } as never)
+  await ui.unmount()
+  expect(calls).toEqual({ model: 0, fork: 0, breakdown: 0 })
 })

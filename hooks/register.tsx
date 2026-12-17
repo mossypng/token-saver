@@ -582,6 +582,18 @@ export function storedPace(value: unknown): Pace | null {
   return { ...(v.week ? { week: v.week } : {}), ...(v.fiveHour ? { fiveHour: v.fiveHour } : {}) }
 }
 
+/**
+ * With the pacer on and no reading in this chat yet, shows the stored one, if
+ * any (0.15.1). A local read of the mod's own store: nothing is asked of Claude.
+ */
+async function adoptStoredPace($: EngineInterface) {
+  try {
+    if (!(await isOn($, 'pacer')) || (await read($, pace))) return
+    const stored = storedPace(await $.store.get(STORE_PACE))
+    if (stored) await update($, pace, () => stored)
+  } catch {}
+}
+
 /** Keeps a reading for the next session; a failed write only means it starts blank. */
 async function rememberPace($: EngineInterface, p: Pace | null) {
   if (!p) return
@@ -1101,6 +1113,9 @@ export async function saverSessionStart($: EngineInterface, e: Parameters<Hook<'
     isTicking = true
     const loop = async () => {
       try {
+        // 0.15.1: while this chat has no reading, look again at the stored
+        // one, so a chat left open picks up a reading another chat saved.
+        await adoptStoredPace($)
         const delay = nextTickDelay(await read($, pace), await $.clock.now())
         $.clock.after(delay, () => {
           update($, tick, n => n + 1).then(loop, () => (isTicking = false))
