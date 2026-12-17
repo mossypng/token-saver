@@ -36,7 +36,11 @@ import {
   isClockBehind,
   paneUsage,
   savingsTable,
+  cacheRow,
+  CACHE_COLD_FROM,
+  storedPace,
 } from './register'
+import type { CacheTaxStatus } from '../types'
 
 test('the context watch warns from 250k tokens', async () => {
   expect(contextWarning(undefined)).toBe(undefined)
@@ -47,6 +51,36 @@ test('the context watch warns from 250k tokens', async () => {
   expect(contextWarning(312_400)?.startsWith('Context is 312k tokens')).toBe(true)
 })
 
+/**
+ * 0.15.0: what the cache guard (folded in from cache-tax) asks of the engine:
+ * a store, the session's id and version, and the command list. It shares the
+ * session.start, prompt.submit, turn.step and turn.complete hooks with the
+ * savers, so a test of those hooks answers these too.
+ */
+function cacheGuardEngine(on: Parameters<Parameters<typeof test>[1]>[1], own: { usage?: boolean; clock?: boolean } = {}) {
+  const stored = new Map<string, unknown>()
+  on('store.get', (_, e) => ({ value: stored.get(e.key) }) as never)
+  on('store.set', (_, e) => {
+    stored.set(e.key, e.value)
+    return { value: undefined } as never
+  })
+  on('store.delete', (_, e) => {
+    stored.delete(e.key)
+    return { value: undefined } as never
+  })
+  on('session.id', () => ({ value: 's1' }) as never)
+  on('session.version', () => ({ value: { version: '2.1.347' } }) as never)
+  on('session.model', () => ({ value: 'claude-opus-5-5' }) as never)
+  on('command.list', () => ({ value: [] }) as never)
+  // A test that answers the clock or usage itself says so with `own`.
+  if (!own.clock) on('clock.now', () => ({ value: Date.parse('2026-12-17T10:00:00Z') }) as never)
+  on('ui.status', () => ({ value: undefined }) as never)
+  if (!own.usage) {
+    on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: 0, window: 1_000_000 }, rateLimits: [] } }) as never)
+  }
+  return stored
+}
+
 async function bandAfterTurn(
   $: Parameters<Parameters<typeof test>[1]>[0],
   on: Parameters<Parameters<typeof test>[1]>[1],
@@ -55,6 +89,7 @@ async function bandAfterTurn(
 ) {
   let usageCalls = 0
   let modelCalls = 0
+  cacheGuardEngine(on, { usage: true, clock: true })
   on('command.register', (_, e) => ({ value: { command: e.name } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.usage', (_, e) => {
@@ -74,7 +109,10 @@ async function bandAfterTurn(
     return <Text>engine row</Text>
   })
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
-  await $.turn.complete({ turnId: 't1', reason: 'end_turn', text: '' } as never)
+  // Usage is read once at the start (0.15.0) and once at the turn's end; the
+  // count below is the turn's.
+  usageCalls = 0
+  await $.turn.complete({ turnId: 't1', reason: 'end_turn', text: '', answer: '' } as never)
   const ui = await $.ui.mount({
     plugin: 'token-saver',
     component: 'AbovePrompt',
@@ -103,12 +141,13 @@ test('with no warnings, the band is the gear button alone', async ($, on) => {
   expect(quiet.warn).toBe(undefined)
 })
 
-test('with only the Context line, the gear button sits on a row above it, not beside it', async ($, on) => {
+test('with only the Context line, the gear button sits beside it, with no row of its own', async ($, on) => {
   const r = await bandAfterTurn($, on, 260_000)
   expect(r.buttons).toEqual([OPEN_ICON])
-  // The Context row is unchanged: the button shares no row with it.
   expect(r.warn).toBe('Context 260k tokens · a good time to write a handover and start fresh.')
-  expect(r.buttonAfterContext).toBe(false)
+  // 0.15.0: the button sits beside the rows, after them in the tree, so the
+  // band is only as tall as the Context line.
+  expect(r.buttonAfterContext).toBe(true)
 })
 
 test('past 250k the band shows the warning, with no model call', async ($, on) => {
@@ -294,6 +333,7 @@ test('effort is only ever lowered', async () => {
 
 test('a simple question runs at low effort on every step; a task does not', async ($, on) => {
   const sent: unknown[] = []
+  cacheGuardEngine(on)
   on('command.register', (_, e) => ({ value: { command: e.name } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
@@ -771,6 +811,7 @@ test('the savings table has a row per saver used, and a token total', async () =
 })
 
 test('the pane groups the switches and says how many are on', async ($, on) => {
+  cacheGuardEngine(on)
   on('command.register', (_, e) => ({ value: { command: e.name } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
@@ -778,12 +819,139 @@ test('the pane groups the switches and says how many are on', async ($, on) => {
   const texts = (await ui.findAll({ type: 'Text' })).map(t => t.text ?? '')
   expect(texts.includes('Saving tokens')).toBe(true)
   expect(texts.includes('Watching usage')).toBe(true)
-  expect(texts.includes('7 of 7 switches on')).toBe(true)
+  // 0.15.0: the cache watch is a real switch now, so eight in all.
+  expect(texts.includes('8 of 8 switches on')).toBe(true)
+  expect(texts.includes('Cache watch')).toBe(true)
   expect(texts.includes('Nothing saved yet.')).toBe(true)
   // Each switch has its note under it.
   expect(texts.includes('Lowers thinking effort for simple questions; never raises it.')).toBe(true)
-  expect(texts.some(t => t.includes('Cache clock: handled by cache-tax.'))).toBe(true)
+  expect(texts.some(t => t.includes('handled by cache-tax'))).toBe(false)
   // No reading yet: no Usage section.
   expect(texts.includes('Usage')).toBe(false)
   await ui.unmount()
+})
+
+// ---------- Cache watch (0.15.0) ----------
+
+const CACHE: CacheTaxStatus = {
+  keepwarm: 'off',
+  leftMs: 0,
+  always: false,
+  alwaysMs: null,
+  autoWarm: false,
+  guard: 'refuse',
+  guardFloorUsd: null,
+  guardLimits: null,
+  cold: false,
+  stopped: null,
+  coldWrites: 0,
+  pingSkipped: false,
+  idlePingUsd: null,
+  contextTokens: 180_000,
+}
+
+test('the Cache line shows only what needs attention', async () => {
+  // Nothing read, or a warm cache: no line.
+  expect(cacheRow(undefined, true)).toBe(undefined)
+  expect(cacheRow(CACHE, true)).toBe(undefined)
+  // Cold and big: a warning with the size, while the watch is on.
+  const cold = cacheRow({ ...CACHE, cold: true }, true)
+  expect(cold?.label).toBe('Cache')
+  // Blue and bold, apart from the amber of a usage limit.
+  expect(cold?.parts[0]).toEqual({ text: 'cold', tone: 'cold', bold: true })
+  expect(cold?.parts[1]?.text).toBe('your next message rewrites up to 180k tokens.')
+  expect(cold?.mustShow).toBe(undefined)
+  // The switch off, a small context, or an unknown state: no line.
+  expect(cacheRow({ ...CACHE, cold: true }, false)).toBe(undefined)
+  expect(cacheRow({ ...CACHE, cold: true, contextTokens: CACHE_COLD_FROM - 1 }, true)).toBe(undefined)
+  expect(cacheRow({ ...CACHE, cold: null }, true)).toBe(undefined)
+  expect(cacheRow({ ...CACHE, cold: true, contextTokens: null }, true)).toBe(undefined)
+})
+
+test('a running keepwarm always shows, even with the switch off: its pings cost tokens', async () => {
+  const on = cacheRow({ ...CACHE, keepwarm: 'on', leftMs: 80 * 60_000 }, false)
+  expect(on?.mustShow).toBe(true)
+  expect(on?.parts.map(p => p.text)).toEqual(['keepwarm on', '1h 20m left', 'pings cost tokens; /keepwarm off to stop'])
+  const skipped = cacheRow({ ...CACHE, keepwarm: 'on', leftMs: 60_000, pingSkipped: true }, true)
+  expect(skipped?.parts[2]?.text).toBe('ping budget reached, no more pings')
+  const stopped = cacheRow({ ...CACHE, keepwarm: 'stopped', stopped: 'cache reads were zero' }, false)
+  expect(stopped?.parts).toEqual([
+    { text: 'keepwarm stopped', tone: 'warn' },
+    { text: 'cache reads were zero', tone: 'dim' },
+  ])
+})
+
+test('the Cache line goes under the other rows', async () => {
+  const row = cacheRow({ ...CACHE, cold: true }, true)
+  const rows = bandRows(null, 260_000, 0, row)
+  expect(rows.map(r => r.label)).toEqual(['Context', 'Cache'])
+  expect(bandRows(null, null, 0, undefined)).toEqual([])
+})
+
+test('one session start registers the savers\' commands and the cache guard\'s', async ($, on) => {
+  cacheGuardEngine(on)
+  const names: string[] = []
+  on('command.register', (_, e) => {
+    names.push(e.name)
+    return { value: { command: e.name } }
+  })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  expect([...names].sort()).toEqual(['cache-tax', 'keepwarm', 'savings', 'switchboard'])
+})
+
+// ---------- Usage when a chat is opened (0.15.0) ----------
+
+const LIMITS = [
+  { kind: 'seven_day', percentUsed: 40, resetsAt: '2026-12-20T09:00:00.000Z' },
+  { kind: 'five_hour', percentUsed: 31, resetsAt: '2026-12-17T13:00:00.000Z' },
+]
+
+test('a stored reading is read back only when it has the shape of one', async () => {
+  expect(storedPace(undefined)).toBe(null)
+  expect(storedPace('40%')).toBe(null)
+  expect(storedPace({})).toBe(null)
+  expect(storedPace({ week: { pct: '40' } })).toBe(null)
+  expect(storedPace({ week: { pct: 40, resetsAt: 5 } })).toBe(null)
+  expect(storedPace({ week: { pct: 40, resetsAt: 'x' }, other: 1 })).toEqual({ week: { pct: 40, resetsAt: 'x' } })
+  expect(storedPace({ fiveHour: { pct: 31 } })).toEqual({ fiveHour: { pct: 31 } })
+})
+
+test('an opened chat shows the last stored reading before any reply', async ($, on) => {
+  const stored = cacheGuardEngine(on)
+  stored.set('pace-1', { week: { pct: 40, resetsAt: LIMITS[0].resetsAt }, fiveHour: { pct: 31, resetsAt: LIMITS[1].resetsAt } })
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('ui.render', ($, e) => {
+    const { Text } = $.ui.resolve(e)
+    return <Text>engine row</Text>
+  })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({
+    plugin: 'token-saver',
+    component: 'AbovePrompt',
+    surface: 'desktop',
+    props: { hasSurvey: false, bodyColumns: 100 },
+  } as never)
+  const texts = (await ui.findAll({ type: 'Text' })).map(t => t.text ?? '')
+  await ui.unmount()
+  expect(texts.includes('Week')).toBe(true)
+  expect(texts.includes('40%')).toBe(true)
+  expect(texts.includes('5-hour')).toBe(true)
+  expect(texts.includes('31%')).toBe(true)
+})
+
+test('each fresh reading is stored for the next chat to open with', async ($, on) => {
+  const stored = cacheGuardEngine(on, { usage: true })
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: 1_000, window: 1_000_000 }, rateLimits: LIMITS } }) as never)
+  on('turn.complete', () => ({ text: '' }) as never)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  stored.delete('pace-1')
+  await $.turn.complete({ turnId: 't1', reason: 'end_turn', text: '', answer: '' } as never)
+  expect(stored.get('pace-1')).toEqual({
+    week: { pct: 40, resetsAt: LIMITS[0].resetsAt },
+    fiveHour: { pct: 31, resetsAt: LIMITS[1].resetsAt },
+  })
 })

@@ -1,7 +1,10 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Hook, MatchedHook, Register } from 'claude-code'
 
-import type { EffortPlan, Pace, Routed, Savings, Switches, Tally, UsageWindow } from '../types'
+import type { CacheTaxStatus, EffortPlan, Pace, Routed, Savings, Switches, Tally, UsageWindow } from '../types'
+// The cache guard and keepwarm, folded in from cache-tax (0.15.0). A mod has
+// one module, so token-saver's register starts cache-tax's from inside.
+import { register as registerCacheTax } from './cache-tax'
 
 // token-saver: a switchboard pane, /savings, half-size browser
 // screenshots, a subagent model selector, an effort optimiser, an input
@@ -63,7 +66,13 @@ const FEATURES: Feature[] = [
     isBuilt: true,
     note: 'Strips colour codes, progress-bar redraws, npm notices and repeated lines from command output. Errors are never cut.',
   },
-  { id: 'cache', name: 'Cache clock', isBuilt: false, note: 'Handled by cache-tax.', group: 'watch' },
+  {
+    id: 'cache',
+    group: 'watch',
+    name: 'Cache watch',
+    isBuilt: true,
+    note: 'Warns above the prompt when the cache has gone cold, so your next message would rewrite the whole conversation. The guard that asks before such a send is set with /cache-tax; /keepwarm keeps the cache warm during a break (pings cost tokens).',
+  },
 ]
 
 const DEFAULT_SWITCHES: Switches = {
@@ -74,6 +83,7 @@ const DEFAULT_SWITCHES: Switches = {
   context: true,
   pacer: true,
   bash: true,
+  cache: true,
 }
 
 // The context watch's mark, in tokens, and the earlier mark used while the
@@ -327,7 +337,15 @@ export function meterCells(bodyColumns: number | undefined): number {
   return Math.max(METER_MIN, Math.floor(bodyColumns - METER_RESERVED))
 }
 
-export type Tone = 'plain' | 'dim' | 'warn' | 'error'
+// 'cold' (0.15.0) is the cache's own blue, kept apart from amber, which means
+// a usage limit is getting close.
+export type Tone = 'plain' | 'dim' | 'warn' | 'error' | 'cold'
+
+/**
+ * The blue of a cold cache: the theme's `ide` colour, a steady blue in both the
+ * light and dark themes, so it follows the theme rather than a fixed hex.
+ */
+export const COLD_COLOUR = 'ide'
 export type BandPart = { text: string; tone: Tone; bold?: boolean }
 /** A meter: `pct` used; with `pace`, use past it takes `over`'s tone. */
 export type Meter = { pct: number; pace?: number; fill: Tone; over: Tone }
@@ -335,7 +353,15 @@ export type Meter = { pct: number; pace?: number; fill: Tone; over: Tone }
  * One band row. A meter row's `parts` is its figure alone, `middle` fills the
  * fixed pace column and `reset` the column after it. Context has `parts` only.
  */
-export type BandRow = { label: string; bar?: Meter; parts: BandPart[]; middle?: BandPart[]; reset?: BandPart[] }
+export type BandRow = {
+  label: string
+  bar?: Meter
+  parts: BandPart[]
+  middle?: BandPart[]
+  reset?: BandPart[]
+  /** Shown in the locked state too: a running keepwarm, whose pings cost tokens (0.15.0). */
+  mustShow?: boolean
+}
 
 /** A bold "4h 10m" and a grey "8:00 pm" (or "Sun 8:00 pm"), or nothing without a reset time. */
 function resetParts(resetsAt: string | undefined, now: number, isBehind = false): BandPart[] {
@@ -360,8 +386,57 @@ export function meterShares(m: Meter, minShare = 0): { fill: number; over: numbe
   return { fill, over: pct - fill, empty: 100 - pct }
 }
 
-/** The band's rows: usage (always, once there is a reading), then the context watch. */
-export function bandRows(p: Pace | null | undefined, tokens: number | null | undefined, now: number): BandRow[] {
+// ---------- Cache watch (0.15.0, with the guard and keepwarm from cache-tax) ----------
+
+/** A cold cache matters from this size: the guard asks before a send from here too (cache-tax's BIG_TOKENS). */
+export const CACHE_COLD_FROM = 50_000
+
+/**
+ * The band's Cache line, or none. A running or stopped keepwarm always shows,
+ * because its pings cost tokens. A cold cache over 50k tokens shows while the
+ * cache watch is on. A warm cache shows nothing: nothing needs attention.
+ */
+export function cacheRow(c: CacheTaxStatus | null | undefined, isWatching: boolean): BandRow | undefined {
+  if (!c) return undefined
+  if (c.keepwarm === 'on') {
+    return {
+      label: 'Cache',
+      mustShow: true,
+      parts: [
+        { text: 'keepwarm on', tone: 'plain' },
+        { text: `${countdownText(c.leftMs, 0)} left`, tone: 'dim' },
+        { text: c.pingSkipped ? 'ping budget reached, no more pings' : 'pings cost tokens; /keepwarm off to stop', tone: 'dim' },
+      ],
+    }
+  }
+  if (c.keepwarm === 'stopped') {
+    return {
+      label: 'Cache',
+      parts: [
+        { text: 'keepwarm stopped', tone: 'warn' },
+        { text: c.stopped ?? 'see /keepwarm status', tone: 'dim' },
+      ],
+    }
+  }
+  if (isWatching && c.cold === true && typeof c.contextTokens === 'number' && c.contextTokens >= CACHE_COLD_FROM) {
+    return {
+      label: 'Cache',
+      parts: [
+        { text: 'cold', tone: 'cold', bold: true },
+        { text: `your next message rewrites up to ${Math.round(c.contextTokens / 1000)}k tokens.`, tone: 'dim' },
+      ],
+    }
+  }
+  return undefined
+}
+
+/** The band's rows: usage (always, once there is a reading), the context watch, then the cache. */
+export function bandRows(
+  p: Pace | null | undefined,
+  tokens: number | null | undefined,
+  now: number,
+  cache?: BandRow,
+): BandRow[] {
   const rows: BandRow[] = []
   const isBehind = isClockBehind(p, now)
   if (p) {
@@ -411,6 +486,7 @@ export function bandRows(p: Pace | null | undefined, tokens: number | null | und
       ],
     })
   }
+  if (cache) rows.push(cache)
   return rows
 }
 
@@ -491,6 +567,28 @@ const tick = atom({ plugin: 'token-saver', key: 'tick' } as const, 0, { shape: '
 
 const STORE_SWITCHES = 'switches-1'
 const STORE_TOTALS = 'totals-2'
+// The latest usage reading, kept for the next session to show at its start (0.15.0).
+const STORE_PACE = 'pace-1'
+
+/** A stored reading, if it has the shape of one; anything else counts as none. */
+export function storedPace(value: unknown): Pace | null {
+  if (!value || typeof value !== 'object') return null
+  const isWindow = (w: unknown) =>
+    w === undefined ||
+    (typeof w === 'object' && w !== null && typeof (w as UsageWindow).pct === 'number' &&
+      ((w as UsageWindow).resetsAt === undefined || typeof (w as UsageWindow).resetsAt === 'string'))
+  const v = value as Pace
+  if (!isWindow(v.week) || !isWindow(v.fiveHour) || (!v.week && !v.fiveHour)) return null
+  return { ...(v.week ? { week: v.week } : {}), ...(v.fiveHour ? { fiveHour: v.fiveHour } : {}) }
+}
+
+/** Keeps a reading for the next session; a failed write only means it starts blank. */
+async function rememberPace($: EngineInterface, p: Pace | null) {
+  if (!p) return
+  try {
+    await $.store.set(STORE_PACE, p)
+  } catch {}
+}
 
 
 // ---------- savings bookkeeping ----------
@@ -968,44 +1066,316 @@ export function savingsTable(session: Savings, totals: Savings): { name: string;
   return [...rows, { name: 'Total', session: total(session), all: total(totals) }]
 }
 
-export const register: Register = on => {
-  // Whether the band's clock loop is running in this copy of the module.
-  let isTicking = false
+// ---------- Handlers shared with the cache guard (0.15.0) ----------
 
-  on('session.start', async ($, e, next) => {
-    const saved = (await $.store.get(STORE_SWITCHES)) as Switches | undefined
-    if (saved) await update($, switches, () => ({ ...DEFAULT_SWITCHES, ...saved }))
-    await $.command.register({ name: 'savings', description: 'Show tokens saved by each token-saver mod' })
-    await $.command.register({ name: 'switchboard', description: 'Open the token-saver switchboard pane' })
-    // The band's clock: one local timer, rescheduled after each tick. It reads
-    // only the stored reading and the PC's clock; it never asks Claude anything.
-    if (!isTicking) {
-      isTicking = true
-      const loop = async () => {
-        try {
-          const delay = nextTickDelay(await read($, pace), await $.clock.now())
-          $.clock.after(delay, () => {
-            update($, tick, n => n + 1).then(loop, () => (isTicking = false))
-          })
-        } catch {
-          isTicking = false
-        }
-      }
-      void loop()
+// A mod may hook an event without a matcher only once, and the checker follows
+// `$` into another file only through a function declaration. So the handlers
+// for the five events cache-tax hooks too (session.start, prompt.submit,
+// turn.step, turn.complete and the band) are declared here, and cache-tax.ts
+// runs each beneath its own hook, in place of `next`.
+
+type AbovePromptHook = MatchedHook<'ui.render', { component: 'AbovePrompt' }>
+
+// Whether the band's clock loop is running in this copy of the module.
+let isTicking = false
+export async function saverSessionStart($: EngineInterface, e: Parameters<Hook<'session.start'>>[1], next: Parameters<Hook<'session.start'>>[2]) {
+  const saved = (await $.store.get(STORE_SWITCHES)) as Switches | undefined
+  if (saved) await update($, switches, () => ({ ...DEFAULT_SWITCHES, ...saved }))
+  await $.command.register({ name: 'savings', description: 'Show tokens saved by each token-saver mod' })
+  await $.command.register({ name: 'switchboard', description: 'Open the token-saver switchboard pane' })
+  // 0.15.0: usage figures come only with a reply in this session, so an opened
+  // chat would show no Week or 5-hour line until then. The limits are the
+  // account's, so the latest reading any session stored is shown until this
+  // session's own first reading replaces it; freshen() counts a window that
+  // has reset since as 0%. Nothing is asked of Claude.
+  try {
+    if ((await isOn($, 'pacer')) && !(await read($, pace))) {
+      const usage = await $.session.usage()
+      const p = paceFrom(usage.rateLimits ?? []) ?? storedPace(await $.store.get(STORE_PACE))
+      if (p) await update($, pace, () => p)
     }
-    return next(e)
-  })
+  } catch {}
+  // The band's clock: one local timer, rescheduled after each tick. It reads
+  // only the stored reading and the PC's clock; it never asks Claude anything.
+  if (!isTicking) {
+    isTicking = true
+    const loop = async () => {
+      try {
+        const delay = nextTickDelay(await read($, pace), await $.clock.now())
+        $.clock.after(delay, () => {
+          update($, tick, n => n + 1).then(loop, () => (isTicking = false))
+        })
+      } catch {
+        isTicking = false
+      }
+    }
+    void loop()
+  }
+  return next(e)
+}
 
-  // Effort optimiser: decide once per main turn, apply on each of its steps.
-  let hadAttachments = false
-  // The user's latest message, so the input router knows what is relevant.
-  let lastTask = ''
+// Effort optimiser: decide once per main turn, apply on each of its steps.
+let hadAttachments = false
+// The user's latest message, so the input router knows what is relevant.
+let lastTask = ''
 
-  on('prompt.submit', async ($, e, next) => {
-    hadAttachments = (e.attachments?.length ?? 0) > 0
-    return next(e)
-  }).catch(($, e, next) => next(e))
+export async function saverPromptSubmit($: EngineInterface, e: Parameters<Hook<'prompt.submit'>>[1], next: Parameters<Hook<'prompt.submit'>>[2]) {
+  hadAttachments = (e.attachments?.length ?? 0) > 0
+  return next(e)
+}
 
+export async function* saverTurnStep($: EngineInterface, e: Parameters<Hook<'turn.step'>>[1], next: Parameters<Hook<'turn.step'>>[2]) {
+  const plan = e.agentId === undefined ? await read($, effortPlan) : null
+  const to = plan && plan.turnId === e.turnId ? lowerTo(e.effort, plan.level) : undefined
+  if (to && e.index === 0) {
+    // Bookkeeping must never stop the effort change itself.
+    try {
+      $.ui.status(`Effort ${to} for this reply (${plan!.reason})`)
+      await record($, 'effort', 0, false, to)
+    } catch {}
+  }
+  return yield* next(to ? { ...e, effort: to } : e)
+}
+
+export async function saverTurnComplete($: EngineInterface, e: Parameters<Hook<'turn.complete'>>[1], next: Parameters<Hook<'turn.complete'>>[2]) {
+  if (e.agentId === undefined) {
+    // Bookkeeping only: a failure here must not stop the turn's end (0.15.0:
+    // this runs inside cache-tax's hook, so it no longer has its own .catch).
+    try {
+      if (await read($, effortPlan)) {
+        $.ui.status(undefined)
+        await update($, effortPlan, () => null)
+      }
+    } catch {}
+    // Context watch: the plain usage call reads the status line's own
+    // figures and costs nothing (no model or token-count request).
+    try {
+      const isContext = await isOn($, 'context')
+      const isPacer = await isOn($, 'pacer')
+      if (isContext || isPacer) {
+        const usage = await $.session.usage()
+        const p = isPacer ? paceFrom(usage.rateLimits ?? []) : null
+        await update($, pace, () => p)
+        await rememberPace($, p)
+        const tokens = isContext ? usage.context.tokens : undefined
+        const warn = contextWarning(tokens, p ? isAheadOfPace(p, await $.clock.now()) : false) ? (tokens as number) : null
+        if ((await read($, contextWarn)) !== warn) await update($, contextWarn, () => warn)
+      }
+    } catch {}
+  }
+  return next(e)
+}
+
+export async function saverAbovePrompt($: EngineInterface, e: Parameters<AbovePromptHook>[1], next: Parameters<AbovePromptHook>[2]) {
+  if (e.props.hasSurvey) return next(e)
+  const raw = (await isOn($, 'pacer')) ? await read($, pace) : null
+  // Reading the tick makes each tick of the band's clock redraw the band.
+  await read($, tick)
+  // The clock is read only when there is a reading to compare it with.
+  const now = raw ? await $.clock.now() : 0
+  const p = freshen(raw, now)
+  const lock = lockState(p, now)
+  // The Cache line (0.15.0): read from the cache guard, which redraws the
+  // band when its state changes. A failed read leaves the line out.
+  let cache: CacheTaxStatus | undefined
+  try {
+    cache = await $.cacheTax.status()
+  } catch {}
+  // The context watch's reading comes at a turn's end. In a chat just opened
+  // there is none yet, so the size the cache guard read from the transcript
+  // stands in for it (0.15.0), held to the same mark.
+  const fallback = cache?.contextTokens
+  const tokens =
+    (await read($, contextWarn)) ??
+    (typeof fallback === 'number' && (await isOn($, 'context')) && contextWarning(fallback, isAheadOfPace(p, now))
+      ? fallback
+      : null)
+  const rows = bandRows(p, tokens, now, cacheRow(cache, await isOn($, 'cache')))
+  const cells = meterCells(e.props.bodyColumns)
+  const { Box, Text, Button } = $.ui.resolve(e)
+  // The button that opens the switchboard pane sits at the right, centred
+  // beside every row the band shows (0.15.0: Context and Cache too), so the
+  // band is only as tall as its rows. With no row at all, the button alone.
+  const openPane = () => $.ui.open({ id: PANE, title: 'Token saver' })
+  // The band refuses a card Button (one holding a Box), so the button cannot
+  // be made taller than its text: it is centred beside the rows instead.
+  const openButton = () => (
+    <Box key="open" flexDirection="row" justifyContent="flex-end" flexShrink={0}>
+      <Button key="open-switchboard" variant="secondary" onPress={openPane}>
+        {OPEN_ICON}
+      </Button>
+    </Box>
+  )
+  const meterRows = rows.filter(row => row.bar)
+  const lineRows = rows.filter(row => !row.bar)
+  const slimRow = (
+    <Box key="open-row" flexDirection="row" justifyContent="flex-end">
+      {openButton()}
+    </Box>
+  )
+  if (rows.length === 0 && !lock) return slimRow
+  // Note: never name a variable `h` in this module: JSX compiles to h(...).
+  const toneProps = (tone: Tone) =>
+    tone === 'warn'
+      ? { color: 'warning' }
+      : tone === 'error'
+        ? { color: 'error' }
+        : tone === 'cold'
+          ? { color: COLD_COLOUR }
+          : tone === 'dim'
+            ? { dimColor: true }
+            : {}
+  const barColour = (tone: Tone) =>
+    tone === 'warn' ? BAR_COLOURS.warn : tone === 'error' ? BAR_COLOURS.error : BAR_COLOURS.fill
+  // Parts joined by grey separator dots, so colour lands on words alone.
+  const joined = (parts: BandPart[], prefix: string) =>
+    parts.flatMap((part, i) => [
+      ...(i === 0
+        ? []
+        : [
+            <Text key={`${prefix}s${i}`} dimColor>
+              ·
+            </Text>,
+          ]),
+      <Text key={`${prefix}p${i}`} {...toneProps(part.tone)} bold={part.bold === true}>
+        {part.text}
+      </Text>,
+    ])
+  // A meter that stretches to fill the room the other columns leave (0.13.0,
+  // as in mock-up B). Every meter row has the same columns, so the meters
+  // are the same length and the figures after them line up.
+  const drawMeter = (m: Meter, key = 'meter') => {
+    const share = meterShares(m, 100 / cells)
+    return (
+      <Box key={key} flexGrow={1} minWidth={METER_MIN} height={1} flexDirection="row" alignItems="center">
+        <Box flexGrow={1} height={BAR_HEIGHT} flexDirection="row" backgroundColor={BAR_COLOURS.track}>
+          <Box width={0} height={BAR_HEIGHT} flexGrow={share.fill} backgroundColor={barColour(m.fill)} />
+          <Box width={0} height={BAR_HEIGHT} flexGrow={share.over} backgroundColor={barColour(m.over)} />
+          <Box width={0} height={BAR_HEIGHT} flexGrow={share.empty} />
+        </Box>
+      </Box>
+    )
+  }
+  // A meter row in columns: label, meter, figure, the week-gone column, then
+  // the reset, right-aligned at the right edge (0.13.0, mock-up B).
+  const drawMeterRow = (row: BandRow) => (
+    <Box key={row.label} flexDirection="row" alignItems="center" gap={1}>
+      <Box width={8} flexShrink={0}>
+        <Text dimColor>{row.label}</Text>
+      </Box>
+      {drawMeter(row.bar as Meter)}
+      <Box width={FIGURE_CELLS} flexShrink={0} flexDirection="row" justifyContent="flex-end">
+        <Text {...toneProps(row.parts[0]?.tone ?? 'plain')} bold tabular>
+          {row.parts[0]?.text ?? ''}
+        </Text>
+      </Box>
+      <Box width={PACE_CELLS} flexShrink={0} flexDirection="row">
+        {joined(row.middle ?? [], 'm')}
+      </Box>
+      {/* The reset in two fixed slots (0.13.2): the countdown right-aligned,
+          the dot, then the clock time left-aligned, so the hours, minutes,
+          dots and weekdays line up from row to row. */}
+      <Box width={COUNTDOWN_CELLS} flexShrink={0} flexDirection="row" justifyContent="flex-end">
+        {row.reset?.[0] ? (
+          <Text {...toneProps(row.reset[0].tone)} bold={row.reset[0].bold === true} tabular>
+            {row.reset[0].text}
+          </Text>
+        ) : null}
+      </Box>
+      <Box width={1} flexShrink={0}>
+        {row.reset?.[1] ? <Text dimColor>·</Text> : null}
+      </Box>
+      <Box width={CLOCK_CELLS} flexShrink={0} flexDirection="row">
+        {row.reset?.[1] ? <Text {...toneProps(row.reset[1].tone)}>{row.reset[1].text}</Text> : null}
+      </Box>
+    </Box>
+  )
+  const drawRow = (row: BandRow) => (
+        <Box key={row.label} flexDirection="row" gap={1}>
+          <Box width={8} flexShrink={0}>
+            <Text dimColor>{row.label}</Text>
+          </Box>
+          {/* Context has no meter: its line runs the full width after its label. */}
+          {row.bar ? drawMeter(row.bar) : null}
+          {/* Separator dots are always grey, so yellow lands on words alone. */}
+          {row.parts.flatMap((part, i) => [
+            ...(i === 0
+              ? []
+              : [
+                  <Text key={`s${i}`} dimColor>
+                    ·
+                  </Text>,
+                ]),
+            i === 0 && row.bar ? (
+              // A meter row's figure sits in a fixed, right-aligned slot.
+              <Box key={`p${i}`} width={FIGURE_CELLS} flexShrink={0} flexDirection="row" justifyContent="flex-end">
+                <Text {...toneProps(part.tone)} bold>
+                  {part.text}
+                </Text>
+              </Box>
+            ) : (
+              <Text key={`p${i}`} {...toneProps(part.tone)} bold={i === 0}>
+                {part.text}
+              </Text>
+            ),
+          ])}
+        </Box>
+  )
+  // The locked state (0.13.0, mock-up C): a red-bordered card in place of the
+  // meter rows. Title and "Back at ..." on the left, a large countdown on the
+  // right (large on desktop; the terminal has one text size), a full-width red
+  // bar, and a grey footer. The countdown ticks from the PC's clock; the
+  // figures wait for the next reading. No padlock: the band has no icons, and
+  // symbol characters drew at the wrong width in 0.9.0.
+  // 0.14.0: the footer keeps only the other window (right-aligned); its
+  // "5-hour countdown" label repeated the title. The Context line is left
+  // out while locked: no work can happen until the reset.
+  if (lock) {
+    return (
+      <Box flexDirection="column" rowGap="xs">
+        <Box key="locked" flexDirection="row" alignItems="center" gap={GEAR_GAP}>
+          <Box key="lock-card" flexDirection="column" flexGrow={1} rowGap="xs" borderStyle="round" borderColor="error" paddingX={1}>
+            <Box key="lock-head" flexDirection="row" alignItems="center" gap={1}>
+              <Box flexDirection="column" flexGrow={1}>
+                <Text color="error" bold>
+                  {lock.title}
+                </Text>
+                <Text dimColor>{lock.back}</Text>
+              </Box>
+              <Text bold size="title" tabular>
+                {lock.until}
+              </Text>
+            </Box>
+            <Box key="lock-bar" flexDirection="row">
+              {drawMeter({ pct: lock.waitPct, fill: 'error', over: 'error' }, 'lock-meter')}
+            </Box>
+            {lock.other ? (
+              <Box key="lock-foot" flexDirection="row" justifyContent="flex-end">
+                <Text dimColor>{lock.other}</Text>
+              </Box>
+            ) : null}
+          </Box>
+          {openButton()}
+        </Box>
+        {/* 0.15.0: a running keepwarm still shows: its pings cost tokens. */}
+        {lineRows.filter(row => row.mustShow).map(drawRow)}
+      </Box>
+    )
+  }
+  // 0.15.0: one column of every row shown (Week, 5-hour, Context, Cache), the
+  // button centred beside it: no slim row of its own, so no blank space.
+  return (
+    <Box key="rows" flexDirection="row" alignItems="center" gap={GEAR_GAP}>
+      <Box flexDirection="column" rowGap="xs" flexGrow={1} flexShrink={1}>
+        {meterRows.map(drawMeterRow)}
+        {lineRows.map(drawRow)}
+      </Box>
+      {openButton()}
+    </Box>
+  )
+}
+
+export const register: Register = (on, options) => {
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
       const plan = (await isOn($, 'effort')) ? effortFor(e.text, hadAttachments) : undefined
@@ -1016,248 +1386,16 @@ export const register: Register = on => {
     return next(e)
   }).catch(($, e, next) => next(e))
 
-  on('turn.step', async function* ($, e, next) {
-    const plan = e.agentId === undefined ? await read($, effortPlan) : null
-    const to = plan && plan.turnId === e.turnId ? lowerTo(e.effort, plan.level) : undefined
-    if (to && e.index === 0) {
-      // Bookkeeping must never stop the effort change itself.
-      try {
-        $.ui.status(`Effort ${to} for this reply (${plan!.reason})`)
-        await record($, 'effort', 0, false, to)
-      } catch {}
-    }
-    return yield* next(to ? { ...e, effort: to } : e)
-  })
-
-  on('turn.complete', async ($, e, next) => {
-    if (e.agentId === undefined) {
-      if (await read($, effortPlan)) {
-        $.ui.status(undefined)
-        await update($, effortPlan, () => null)
-      }
-      // Context watch: the plain usage call reads the status line's own
-      // figures and costs nothing (no model or token-count request).
-      try {
-        const isContext = await isOn($, 'context')
-        const isPacer = await isOn($, 'pacer')
-        if (isContext || isPacer) {
-          const usage = await $.session.usage()
-          const p = isPacer ? paceFrom(usage.rateLimits ?? []) : null
-          await update($, pace, () => p)
-          const tokens = isContext ? usage.context.tokens : undefined
-          const warn = contextWarning(tokens, p ? isAheadOfPace(p, await $.clock.now()) : false) ? (tokens as number) : null
-          if ((await read($, contextWarn)) !== warn) await update($, contextWarn, () => warn)
-        }
-      } catch {}
-    }
-    return next(e)
-  }).catch(($, e, next) => next(e))
-
   // Usage pacer: rate-limit windows also move between turns (other sessions,
   // a reset). The engine pushes the reading; nothing is polled.
   on('session.measure', async ($, e, next) => {
     if (e.changed.includes('rateLimits') && (await isOn($, 'pacer'))) {
       const p = paceFrom(e.rateLimits)
       await update($, pace, () => p)
+      await rememberPace($, p)
     }
     return next(e)
   }).catch(($, e, next) => next(e))
-
-  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
-    if (e.props.hasSurvey) return next(e)
-    const raw = (await isOn($, 'pacer')) ? await read($, pace) : null
-    // Reading the tick makes each tick of the band's clock redraw the band.
-    await read($, tick)
-    // The clock is read only when there is a reading to compare it with.
-    const now = raw ? await $.clock.now() : 0
-    const p = freshen(raw, now)
-    const tokens = await read($, contextWarn)
-    const lock = lockState(p, now)
-    const rows = bandRows(p, tokens, now)
-    const cells = meterCells(e.props.bodyColumns)
-    const { Box, Text, Button } = $.ui.resolve(e)
-    // The button that opens the switchboard pane sits at the right, centred
-    // beside the meter rows (Week and 5-hour). The Context line runs full width
-    // under them and never shares a row with the button: with no meter row,
-    // the button gets a slim row of its own above Context.
-    const openPane = () => $.ui.open({ id: PANE, title: 'Token saver' })
-    // The band refuses a card Button (one holding a Box), so the button cannot
-    // be made taller than its text: it is centred beside the meter rows instead.
-    const openButton = () => (
-      <Box key="open" flexDirection="row" justifyContent="flex-end" flexShrink={0}>
-        <Button key="open-switchboard" variant="secondary" onPress={openPane}>
-          {OPEN_ICON}
-        </Button>
-      </Box>
-    )
-    const meterRows = rows.filter(row => row.bar)
-    const lineRows = rows.filter(row => !row.bar)
-    const slimRow = (
-      <Box key="open-row" flexDirection="row" justifyContent="flex-end">
-        {openButton()}
-      </Box>
-    )
-    if (rows.length === 0 && !lock) return slimRow
-    // Note: never name a variable `h` in this module: JSX compiles to h(...).
-    const toneProps = (tone: Tone) =>
-      tone === 'warn'
-        ? { color: 'warning' }
-        : tone === 'error'
-          ? { color: 'error' }
-          : tone === 'dim'
-            ? { dimColor: true }
-            : {}
-    const barColour = (tone: Tone) =>
-      tone === 'warn' ? BAR_COLOURS.warn : tone === 'error' ? BAR_COLOURS.error : BAR_COLOURS.fill
-    // Parts joined by grey separator dots, so colour lands on words alone.
-    const joined = (parts: BandPart[], prefix: string) =>
-      parts.flatMap((part, i) => [
-        ...(i === 0
-          ? []
-          : [
-              <Text key={`${prefix}s${i}`} dimColor>
-                ·
-              </Text>,
-            ]),
-        <Text key={`${prefix}p${i}`} {...toneProps(part.tone)} bold={part.bold === true}>
-          {part.text}
-        </Text>,
-      ])
-    // A meter that stretches to fill the room the other columns leave (0.13.0,
-    // as in mock-up B). Every meter row has the same columns, so the meters
-    // are the same length and the figures after them line up.
-    const drawMeter = (m: Meter, key = 'meter') => {
-      const share = meterShares(m, 100 / cells)
-      return (
-        <Box key={key} flexGrow={1} minWidth={METER_MIN} height={1} flexDirection="row" alignItems="center">
-          <Box flexGrow={1} height={BAR_HEIGHT} flexDirection="row" backgroundColor={BAR_COLOURS.track}>
-            <Box width={0} height={BAR_HEIGHT} flexGrow={share.fill} backgroundColor={barColour(m.fill)} />
-            <Box width={0} height={BAR_HEIGHT} flexGrow={share.over} backgroundColor={barColour(m.over)} />
-            <Box width={0} height={BAR_HEIGHT} flexGrow={share.empty} />
-          </Box>
-        </Box>
-      )
-    }
-    // A meter row in columns: label, meter, figure, the week-gone column, then
-    // the reset, right-aligned at the right edge (0.13.0, mock-up B).
-    const drawMeterRow = (row: BandRow) => (
-      <Box key={row.label} flexDirection="row" alignItems="center" gap={1}>
-        <Box width={8} flexShrink={0}>
-          <Text dimColor>{row.label}</Text>
-        </Box>
-        {drawMeter(row.bar as Meter)}
-        <Box width={FIGURE_CELLS} flexShrink={0} flexDirection="row" justifyContent="flex-end">
-          <Text {...toneProps(row.parts[0]?.tone ?? 'plain')} bold tabular>
-            {row.parts[0]?.text ?? ''}
-          </Text>
-        </Box>
-        <Box width={PACE_CELLS} flexShrink={0} flexDirection="row">
-          {joined(row.middle ?? [], 'm')}
-        </Box>
-        {/* The reset in two fixed slots (0.13.2): the countdown right-aligned,
-            the dot, then the clock time left-aligned, so the hours, minutes,
-            dots and weekdays line up from row to row. */}
-        <Box width={COUNTDOWN_CELLS} flexShrink={0} flexDirection="row" justifyContent="flex-end">
-          {row.reset?.[0] ? (
-            <Text {...toneProps(row.reset[0].tone)} bold={row.reset[0].bold === true} tabular>
-              {row.reset[0].text}
-            </Text>
-          ) : null}
-        </Box>
-        <Box width={1} flexShrink={0}>
-          {row.reset?.[1] ? <Text dimColor>·</Text> : null}
-        </Box>
-        <Box width={CLOCK_CELLS} flexShrink={0} flexDirection="row">
-          {row.reset?.[1] ? <Text {...toneProps(row.reset[1].tone)}>{row.reset[1].text}</Text> : null}
-        </Box>
-      </Box>
-    )
-    const drawRow = (row: BandRow) => (
-          <Box key={row.label} flexDirection="row" gap={1}>
-            <Box width={8} flexShrink={0}>
-              <Text dimColor>{row.label}</Text>
-            </Box>
-            {/* Context has no meter: its line runs the full width after its label. */}
-            {row.bar ? drawMeter(row.bar) : null}
-            {/* Separator dots are always grey, so yellow lands on words alone. */}
-            {row.parts.flatMap((part, i) => [
-              ...(i === 0
-                ? []
-                : [
-                    <Text key={`s${i}`} dimColor>
-                      ·
-                    </Text>,
-                  ]),
-              i === 0 && row.bar ? (
-                // A meter row's figure sits in a fixed, right-aligned slot.
-                <Box key={`p${i}`} width={FIGURE_CELLS} flexShrink={0} flexDirection="row" justifyContent="flex-end">
-                  <Text {...toneProps(part.tone)} bold>
-                    {part.text}
-                  </Text>
-                </Box>
-              ) : (
-                <Text key={`p${i}`} {...toneProps(part.tone)} bold={i === 0}>
-                  {part.text}
-                </Text>
-              ),
-            ])}
-          </Box>
-    )
-    // The locked state (0.13.0, mock-up C): a red-bordered card in place of the
-    // meter rows. Title and "Back at ..." on the left, a large countdown on the
-    // right (large on desktop; the terminal has one text size), a full-width red
-    // bar, and a grey footer. The countdown ticks from the PC's clock; the
-    // figures wait for the next reading. No padlock: the band has no icons, and
-    // symbol characters drew at the wrong width in 0.9.0.
-    // 0.14.0: the footer keeps only the other window (right-aligned); its
-    // "5-hour countdown" label repeated the title. The Context line is left
-    // out while locked: no work can happen until the reset.
-    if (lock) {
-      return (
-        <Box flexDirection="column" rowGap="xs">
-          <Box key="locked" flexDirection="row" alignItems="center" gap={GEAR_GAP}>
-            <Box key="lock-card" flexDirection="column" flexGrow={1} rowGap="xs" borderStyle="round" borderColor="error" paddingX={1}>
-              <Box key="lock-head" flexDirection="row" alignItems="center" gap={1}>
-                <Box flexDirection="column" flexGrow={1}>
-                  <Text color="error" bold>
-                    {lock.title}
-                  </Text>
-                  <Text dimColor>{lock.back}</Text>
-                </Box>
-                <Text bold size="title" tabular>
-                  {lock.until}
-                </Text>
-              </Box>
-              <Box key="lock-bar" flexDirection="row">
-                {drawMeter({ pct: lock.waitPct, fill: 'error', over: 'error' }, 'lock-meter')}
-              </Box>
-              {lock.other ? (
-                <Box key="lock-foot" flexDirection="row" justifyContent="flex-end">
-                  <Text dimColor>{lock.other}</Text>
-                </Box>
-              ) : null}
-            </Box>
-            {openButton()}
-          </Box>
-        </Box>
-      )
-    }
-    return (
-      <Box flexDirection="column" rowGap="xs">
-        {meterRows.length === 0 ? (
-          slimRow
-        ) : (
-          <Box key="meters" flexDirection="row" alignItems="center" gap={GEAR_GAP}>
-            <Box flexDirection="column" rowGap="xs" flexGrow={1}>
-              {meterRows.map(drawMeterRow)}
-            </Box>
-            {openButton()}
-          </Box>
-        )}
-        {lineRows.map(drawRow)}
-      </Box>
-    )
-  })
 
   on('agent.spawn', async ($, e, next) => {
     // Leave alone: a model already chosen, forks (always inherit), teammates,
@@ -1544,4 +1682,10 @@ export const register: Register = on => {
       </Box>
     )
   })
+
+  // The cache guard and keepwarm (cache-tax, folded in at 0.15.0): its own
+  // hooks, commands (/keepwarm, /cache-tax) and options, unchanged but for the
+  // display, which the band above now draws as its Cache line. Its hooks for
+  // the events both parts share run token-saver's handlers beneath their own.
+  registerCacheTax(on, options)
 }

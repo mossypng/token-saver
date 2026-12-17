@@ -14,12 +14,17 @@ Each saver can be switched on or off in the switchboard pane.
 - **Effort optimiser:** short, plain questions run at lower effort. It only ever lowers effort, never raises it.
 - **Input router:** large documents, logs, data files and read-only connector results (over about 7,500 tokens) are condensed into notes by Haiku. Source code, config, `.md` and `.txt` files, and figures about money are never condensed. A ranged read or the same call again returns the full text, and edits wait until Claude has read the exact text.
 - **Bash output tidier:** removes colour codes, progress-bar redraws, npm notices and long runs of repeated lines from command output. Errors are never cut.
+- **Cache watch, cold-send guard and keepwarm** (from [cache-tax](https://github.com/karanb192/cache-tax) by Karan Bansal, MIT): Claude reuses the conversation it has already read at a much lower price (the prompt cache), but only for an hour after the last message. After that, your next message makes Claude read the whole conversation again at full price.
+  - A **Cache** line in the band says when the cache has gone cold and how many tokens your next message would rewrite (from 50k tokens).
+  - The **guard** asks before such a message goes out, showing the estimated cost: **Send anyway** or **Don't send**. `/cache-tax` shows the cache state; `/cache-tax guard warn|refuse|limits` changes what the guard does.
+  - **Keepwarm:** `/keepwarm 90m` before a break sends a small ping every 50 idle minutes so the cache stays warm; `/keepwarm off` stops it. Pings cost tokens, so the band always shows when keepwarm is running. Auto keepwarm is off by default.
+  - Options (Cache display, Auto keepwarm, Ping floor, Headless prompts) are in the plugin's settings.
 
 Savings figures are estimates of tokens kept out of the conversation.
 
 ## Privacy
 
-The mod makes no network requests of its own, runs no programs and reads no files beyond what Claude already reads. The only model call is the input router's, which asks Haiku through your own Claude Code session to condense text Claude was about to read anyway. Your switches and savings totals are stored by Claude Code on your own machine.
+The mod makes no network requests of its own, runs no programs and reads no files beyond what Claude already reads. It makes two kinds of model call, both through your own Claude Code session: the input router asks Haiku to condense text Claude was about to read anyway, and keepwarm, only while you have it running, sends a one-word ping over the conversation to keep the cache warm. Your switches, savings totals and keepwarm settings are stored by Claude Code on your own machine.
 
 ## Install
 
@@ -39,6 +44,8 @@ claude plugin install token-saver --marketplace mossypng/token-saver
 
 In the Claude desktop app, where `/plugin` doesn't run: click **+** next to the prompt box, then **Plugins**, **Add marketplace** with `mossypng/token-saver`, then **Add plugin**.
 
+If you also have the separate cache-tax mod installed, turn it off: token-saver includes it, and with both on you would be asked twice before a cold send, and `/keepwarm` and `/cache-tax` would clash.
+
 ## Licence
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). The cache guard and keepwarm (`hooks/cache-tax.ts`, `hooks/status-icons.ts`) are from cache-tax 2.5.1 by Karan Bansal, also MIT: see [LICENSE-cache-tax](LICENSE-cache-tax).
