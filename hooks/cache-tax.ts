@@ -750,7 +750,24 @@ async function seat($: EngineInterface, s: State, id?: string): Promise<number> 
   if (usage.context.tokens) s.ctx = usage.context.tokens
   // A resumed transcript's last response came somewhere between its first launch and now; only the resume fields say where.
   s.resumedAt = !s.lastRequestAt && usage.context.tokens ? usage.startedAt : 0
+  // token-saver (0.16.1): the transcript file was last written at or just after the last response, so its time is a
+  // closer bound than the first launch. Why: after an app restart the desktop app resumes a chat with no time of its
+  // last response, and a chat first launched hours earlier was called "may be cold" minutes after its last reply.
+  // A failed read keeps the first launch, as upstream.
+  if (s.resumedAt) s.resumedAt = Math.max(s.resumedAt, await transcriptWrittenAt($))
   return now
+}
+
+/** When the conversation's transcript file was last written, or 0 when it cannot be read (token-saver, 0.16.1). */
+async function transcriptWrittenAt($: EngineInterface): Promise<number> {
+  try {
+    const { transcriptPath } = await $.session.info()
+    if (!transcriptPath) return 0
+    const stat = await $.fs.stat(transcriptPath)
+    return typeof stat?.mtimeMs === 'number' && Number.isFinite(stat.mtimeMs) ? stat.mtimeMs : 0
+  } catch {
+    return 0
+  }
 }
 
 /** Seats the state in the conversation that followed a /clear or a resume, once, and arms what always or a window opened meanwhile asks for. */
@@ -923,6 +940,8 @@ function holdMs(s: State, now: number): number {
 }
 
 /** The "Auto keepwarm" option: whether a paid cold write arms keepwarm for three hours by itself. Set in register. */
+// token-saver (0.16.1): the conversation and resume line last logged, so the line is not said twice.
+let resumeSaidFor = ''
 let autoWarm = true
 
 /** Reads the "autoWarm" option: anything but "off" keeps the default, on. */
@@ -1208,9 +1227,16 @@ export const register = (on: On, options: PluginOptions) => {
       }
       if (s.sid !== sid || s.gen !== gen || s.idleGen !== idleGen || s.lastRequestAt !== (s.restoredPingAt || responseAt)) return r
     }
-    if (line && !s.restoredPingAt) $.ui.log(line)
+    // token-saver (0.16.1): said once per conversation. Why: in the desktop app an opened chat showed the line twice.
+    if (line && !s.restoredPingAt && resumeSaidFor !== `${sid}:${line}`) {
+      resumeSaidFor = `${sid}:${line}`
+      $.ui.log(line)
+    }
     // The seeded clock decides whether a restored or always window pings before the first turn: never when it is cold.
     await arm($, s)
+    // token-saver (0.16.1): redraw now that the cache's state is known. Why: the band's Cache line read the state
+    // from before this seeding, so an opened cold chat showed no "cold" until something else redrew the band.
+    updateStatus($, s, await $.clock.now())
     return r
   })
 

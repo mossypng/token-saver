@@ -1,6 +1,6 @@
 {
   "name": "token-saver",
-  "version": "0.16.0",
+  "version": "0.16.1",
   "description": "Token savers for Claude Code: a switchboard pane, /savings, half-size browser screenshots, a subagent model selector, an effort optimiser, an input router, a context watch, a usage pacer, a Bash output tidier, and a cache watch with the cold-send guard and /keepwarm from cache-tax (by Karan Bansal, MIT). Keepwarm pings cost tokens.",
   "author": { "name": "mossypng" },
   "license": "MIT",

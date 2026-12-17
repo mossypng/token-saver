@@ -1,5 +1,14 @@
 # token-saver changelog
 
+## 0.16.1 (17/12/2026)
+Fixes for old chats looking different from each other after installing 0.16.0 (screenshots of 17/12/2026: one cold chat with all four lines, two with no Cache line, one with no band at all, a repeated "resuming cold" line, and different Week and 5-hour figures side by side).
+- Fix: an opened cold chat shows its Cache line straight away. Why: the cache guard learns the chat is cold from the resume event, after the band has first drawn, and did not ask for a redraw, so "cold" showed only once something else redrew the band.
+- Fix: the "resuming cold" line is said once per chat (it showed twice in the desktop app).
+- Fix: the band always listens for its clock. Why: a draw that left early (while the app shows a survey) read nothing, so nothing redrew the band, which is the likely cause of a chat with no band at all. Not confirmed: the app keeps no log of it.
+- Fix: open chats take on a newer usage reading saved by another chat (`pace-1` now carries the time it was taken; `storedPaceAt`). Why: each chat kept the first reading it got, so chats side by side showed different figures for the same account. A reading stored before 0.16.1 has no time and is only used by a chat that has none.
+- Fix: after an app restart, a resumed chat is called "may be cold" only if its transcript file was last written an hour or more ago. Why: the desktop app resumes a chat with no time of its last reply, and the guard measured from the chat's first launch, so this chat was warned minutes after its last reply. A failed read keeps the old behaviour.
+- Tests: a stored reading carries its time; a newer stored reading replaces an open chat's, an older one does not. 58 in all. The redraw, the once-only line and the transcript time are not covered by tests (they run in the resume event, which the tests do not stage); check them by opening old chats.
+
 ## 0.16.0 (17/12/2026)
 Fixes from the independent review of 17/12/2026. Why: the review found the mod's own savings figure (under 10k tokens) was small against the week's use, that most use was rereading long conversations, and that two promises in the README were not kept.
 - Fix: the input router never condenses figures. Spreadsheets and bank exports (`.csv`, `.tsv`, `.xls`, `.xlsx`, `.xlsm`, `.ods`, `.numbers`, `.ofx`, `.qfx`, `.qif`, `.qbo`), and any file whose own name speaks of money (account, balance, bank, budget, statement, transaction, invoice, tax, super, portfolio and the like), are now always passed through whole. Why: the README promised "figures about money are never condensed", but only connector names were checked, so a bank export `.csv` could reach Haiku and come back as notes. Only the file's name is read, not its folders.

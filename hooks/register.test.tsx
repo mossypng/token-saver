@@ -39,6 +39,7 @@ import {
   cacheRow,
   CACHE_COLD_FROM,
   storedPace,
+  storedPaceAt,
   haikuCost,
   HAIKU_SHARE,
 } from './register'
@@ -973,10 +974,15 @@ test('each fresh reading is stored for the next chat to open with', async ($, on
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
   stored.delete('pace-1')
   await $.turn.complete({ turnId: 't1', reason: 'end_turn', text: '', answer: '' } as never)
-  expect(stored.get('pace-1')).toEqual({
+  // 0.16.1: with the time it was taken.
+  const saved = stored.get('pace-1') as { at?: unknown }
+  expect(storedPace(saved)).toEqual({
     week: { pct: 40, resetsAt: LIMITS[0].resetsAt },
     fiveHour: { pct: 31, resetsAt: LIMITS[1].resetsAt },
   })
+  expect(typeof saved.at).toBe('number')
+  expect(storedPaceAt(saved)).toBe(saved.at as number)
+  expect(storedPaceAt({ week: { pct: 1 } })).toBe(0)
 })
 
 test('a chat left open picks up a reading another chat saves, on the band\'s next tick', async ($, on) => {
@@ -1008,6 +1014,15 @@ test('a chat left open picks up a reading another chat saves, on the band\'s nex
   const texts = await band()
   expect(texts.includes('Week')).toBe(true)
   expect(texts.includes('40%')).toBe(true)
+  // 0.16.1: a newer reading from another chat replaces this one; an older one does not.
+  stored.set('pace-1', { week: { pct: 55, resetsAt: LIMITS[0].resetsAt }, at: Date.parse('2026-12-17T10:05:00Z') })
+  await clock.advance(61_000)
+  expect((await band()).includes('55%')).toBe(true)
+  stored.set('pace-1', { week: { pct: 20, resetsAt: LIMITS[0].resetsAt }, at: Date.parse('2026-12-17T09:00:00Z') })
+  await clock.advance(61_000)
+  const kept = await band()
+  expect(kept.includes('55%')).toBe(true)
+  expect(kept.includes('20%')).toBe(false)
 })
 
 test('showing and running the band asks Claude nothing: no model call, no fork, no token count', async ($, on) => {

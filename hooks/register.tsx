@@ -585,15 +585,32 @@ export function storedPace(value: unknown): Pace | null {
   return { ...(v.week ? { week: v.week } : {}), ...(v.fiveHour ? { fiveHour: v.fiveHour } : {}) }
 }
 
+/** When a stored reading was taken (0.16.1), or 0 for one stored before then. */
+export function storedPaceAt(value: unknown): number {
+  const at = value && typeof value === 'object' ? (value as { at?: unknown }).at : undefined
+  return typeof at === 'number' && Number.isFinite(at) ? at : 0
+}
+
+// When this chat's reading was taken, or 0 when it has none or does not know.
+let paceAt = 0
+
 /**
- * With the pacer on and no reading in this chat yet, shows the stored one, if
- * any (0.15.1). A local read of the mod's own store: nothing is asked of Claude.
+ * With the pacer on, shows the stored reading when this chat has none yet
+ * (0.15.1), or when the stored one is newer than this chat's (0.16.1). Why:
+ * the limits are the account's, but each open chat kept the first reading it
+ * got, so chats side by side showed different figures. A local read of the
+ * mod's own store: nothing is asked of Claude.
  */
 async function adoptStoredPace($: EngineInterface) {
   try {
-    if (!(await isOn($, 'pacer')) || (await read($, pace))) return
-    const stored = storedPace(await $.store.get(STORE_PACE))
-    if (stored) await update($, pace, () => stored)
+    if (!(await isOn($, 'pacer'))) return
+    const value = await $.store.get(STORE_PACE)
+    const stored = storedPace(value)
+    if (!stored) return
+    const at = storedPaceAt(value)
+    if ((await read($, pace)) && at <= paceAt) return
+    paceAt = at
+    await update($, pace, () => stored)
   } catch {}
 }
 
@@ -621,7 +638,10 @@ async function tidiedShell<R extends ShellRan>($: EngineInterface, ran: R): Prom
 async function rememberPace($: EngineInterface, p: Pace | null) {
   if (!p) return
   try {
-    await $.store.set(STORE_PACE, p)
+    // 0.16.1: with the time it was taken, so other chats know it is newer.
+    const at = await $.clock.now()
+    paceAt = at
+    await $.store.set(STORE_PACE, { ...p, at })
   } catch {}
 }
 
@@ -1198,7 +1218,11 @@ export async function saverSessionStart($: EngineInterface, e: Parameters<Hook<'
   try {
     if ((await isOn($, 'pacer')) && !(await read($, pace))) {
       const usage = await $.session.usage()
-      const p = paceFrom(usage.rateLimits ?? []) ?? storedPace(await $.store.get(STORE_PACE))
+      const live = paceFrom(usage.rateLimits ?? [])
+      const value = live ? undefined : await $.store.get(STORE_PACE)
+      const p = live ?? storedPace(value)
+      // 0.16.1: a live reading counts as taken now; a stored one keeps its time.
+      paceAt = live ? await $.clock.now() : storedPaceAt(value)
       if (p) await update($, pace, () => p)
     }
   } catch {}
@@ -1277,10 +1301,12 @@ export async function saverTurnComplete($: EngineInterface, e: Parameters<Hook<'
 }
 
 export async function saverAbovePrompt($: EngineInterface, e: Parameters<AbovePromptHook>[1], next: Parameters<AbovePromptHook>[2]) {
+  // Reading the tick makes each tick of the band's clock redraw the band. Read
+  // first (0.16.1): a draw that left early, such as while a survey showed,
+  // read nothing, so nothing redrew the band and it stayed empty.
+  await read($, tick)
   if (e.props.hasSurvey) return next(e)
   const raw = (await isOn($, 'pacer')) ? await read($, pace) : null
-  // Reading the tick makes each tick of the band's clock redraw the band.
-  await read($, tick)
   // The clock is read only when there is a reading to compare it with.
   const now = raw ? await $.clock.now() : 0
   const p = freshen(raw, now)
