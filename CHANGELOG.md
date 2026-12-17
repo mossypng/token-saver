@@ -1,5 +1,13 @@
 # token-saver changelog
 
+## 0.16.3 (17/12/2026)
+The cause of old chats differing, found by 0.16.2's trace, is fixed, and the trace is removed.
+- What the trace showed (17/12/2026, six old chats and this one): the desktop app runs two copies of the mod behind a chat. One starts in the background for each recent chat when the app opens, the other when the chat is opened, and that one draws the band. Both start with no surface named (`surface` null) and as not interactive.
+- Fix: a session with no surface named now counts as one with a band, so the cache guard asks the band to redraw whenever the cache state changes. Why: upstream redrew only for a surface named terminal or desktop, so in the desktop app the band never heard that a chat had gone cold. It showed "cold" only when it happened to draw after the resume event, which is why the same chat showed the Cache line in one round and not the next. Only the phone app and VS Code, known to have no band, still get the status entry.
+- Fix: the "resuming cold" line is checked against the store, which both copies share, so it is said once per chat (a second time only after 10 minutes). 0.16.1's check worked only within one copy.
+- Removed: the trace. Its records are deleted from the store at the next session start.
+- Not covered by tests (the tests do not stage the app's two copies or a missing surface); check by opening old chats. 58 tests.
+
 ## 0.16.2 (17/12/2026)
 A temporary trace, to find why old chats still differ after 0.16.1. Why: with 0.16.1 the usage figures matched in every chat, but the Cache line showed in some cold chats and not others, one chat showed no band, and the "resuming cold" line still came twice in some chats, though 0.16.1 stops a second line within one running copy of the mod. That points to two copies of the mod behind one chat, or the resume event arriving in a way the code does not expect; the code alone cannot say which.
 - New: each running copy of the mod keeps a short record in its own store (`trace:<copy>`): the session start, the resume event's fields and the state it met, whether it seeded the cache state or gave up, and each change in what the band draws (its rows, the cache state, a survey). At most 60 entries a copy; records older than a day are removed. It stays on this PC, sends nothing and asks nothing of Claude. To be removed once the cause is found.

@@ -5,7 +5,7 @@
 // state; and `contextTokens` in the status other code reads.
 import type { EngineInterface, On, PluginOptions } from 'claude-code'
 import { statusIcons } from './status-icons'
-import { saverAbovePrompt, saverPromptSubmit, saverSessionStart, saverTurnComplete, saverTurnStep, trace } from './register'
+import { saverAbovePrompt, saverPromptSubmit, saverSessionStart, saverTurnComplete, saverTurnStep } from './register'
 import type { CacheTaxStatus } from '../types'
 
 const TTL_MS = 60 * 60 * 1000
@@ -942,6 +942,9 @@ function holdMs(s: State, now: number): number {
 /** The "Auto keepwarm" option: whether a paid cold write arms keepwarm for three hours by itself. Set in register. */
 // token-saver (0.16.1): the conversation and resume line last logged, so the line is not said twice.
 let resumeSaidFor = ''
+// token-saver (0.16.3): the same line, kept in the store for every copy of the mod, and how long it counts as said.
+const KEY_RESUME_SAID = 'resume-said'
+const RESUME_SAID_MS = 10 * 60 * 1000
 let autoWarm = true
 
 /** Reads the "autoWarm" option: anything but "off" keeps the default, on. */
@@ -1131,9 +1134,14 @@ export const register = (on: On, options: PluginOptions) => {
     const r = await next(e)
     headless = !e.isInteractive
     // `display: status` leaves the row above the prompt to others and shows the state as a status entry.
-    s.hasBand = s.display === 'band' && (e.surface === 'terminal' || e.surface === 'desktop')
+    // token-saver (0.16.3): a surface not named counts as one with a band. Why: the trace of 17/12/2026 showed the
+    // desktop app starts every chat with no surface named, so the band was never told to redraw when the cache state
+    // changed, and whether an opened chat showed "cold" depended on which came first. Upstream asked for terminal or
+    // desktop by name; only the surfaces known to have no band (the phone app, VS Code) are left out now.
+    const isBandSurface = e.surface !== 'mobile' && e.surface !== 'vscode'
+    s.hasBand = s.display === 'band' && isBandSurface
     // token-saver: elsewhere (no band) the state still shows as a status entry, as upstream.
-    s.inSaverBand = s.display === 'token-saver' && (e.surface === 'terminal' || e.surface === 'desktop')
+    s.inSaverBand = s.display === 'token-saver' && isBandSurface
     if (s.inSaverBand) $.ui.status(undefined)
     if (s.hasBand) {
       const theme = (await $.config.list()).find(row => row.key === 'theme')?.value
@@ -1178,7 +1186,6 @@ export const register = (on: On, options: PluginOptions) => {
       $.ui.log('the hook form (cache-tax@claude-code-hooks) is also installed, so a cold send is warned about or refused twice. Uninstall it, or /cache-tax guard warn here.')
     }
     updateStatus($, s, now)
-    await trace($, 'cache.start', { inSaverBand: s.inSaverBand, lastRequestAt: s.lastRequestAt > 0, ctx: s.ctx, resumedAt: s.resumedAt > 0 })
     return r
   })
 
@@ -1194,17 +1201,6 @@ export const register = (on: On, options: PluginOptions) => {
   // Resume fields seed the guard before any turn of the resumed session has run.
   on('classic.SessionStart', async ($, e, next) => {
     const r = await next(e)
-    // token-saver (0.16.2): trace what the resume event brought and the state it met.
-    await trace($, 'resume', {
-      source: e.source,
-      eventSid: String(e.session_id ?? '').slice(0, 8),
-      seatedSid: s.sid.slice(0, 8),
-      secs: (e as ResumeFields).seconds_since_last_response ?? null,
-      ctx: (e as ResumeFields).context_tokens ?? null,
-      expired: (e as ResumeFields).prompt_cache_likely_expired ?? null,
-      lastRequestAt: s.lastRequestAt > 0,
-      inSaverBand: s.inSaverBand,
-    })
     // A resumed or cleared conversation is not the one a ping in flight was sent for.
     outdate(s)
     // The conversation moved under this state without session.end reaching it: the payload names another id, or a
@@ -1218,10 +1214,7 @@ export const register = (on: On, options: PluginOptions) => {
     const last = s.lastRequestAt
     const idleGen = s.idleGen
     const observedAt = await $.clock.now()
-    if (s.sid !== sid || s.gen !== gen || s.lastRequestAt !== last || s.idleGen !== idleGen) {
-      await trace($, 'resume.moved', { sidMoved: s.sid !== sid, genMoved: s.gen !== gen, requestMoved: s.lastRequestAt !== last })
-      return r
-    }
+    if (s.sid !== sid || s.gen !== gen || s.lastRequestAt !== last || s.idleGen !== idleGen) return r
     const line = seedFromResume(s, e, observedAt)
     if (e.source === 'resume' && sid && s.build && typeof e.seconds_since_last_response === 'number') {
       // Seed the guard first. A slow optional read must never leave the first returning send unguarded.
@@ -1245,19 +1238,20 @@ export const register = (on: On, options: PluginOptions) => {
     // token-saver (0.16.1): said once per conversation. Why: in the desktop app an opened chat showed the line twice.
     if (line && !s.restoredPingAt && resumeSaidFor !== `${sid}:${line}`) {
       resumeSaidFor = `${sid}:${line}`
-      $.ui.log(line)
+      // 0.16.3: also checked in the store, which every copy of the mod shares. Why: the desktop app runs two copies
+      // behind an opened chat, each with its own memory. A failed read says the line, as before.
+      const said = (await $.store.get(KEY_RESUME_SAID).catch(() => undefined)) as { key?: string; at?: number } | undefined
+      const at = await $.clock.now()
+      if (!(said?.key === resumeSaidFor && typeof said.at === 'number' && at - said.at < RESUME_SAID_MS)) {
+        await $.store.set(KEY_RESUME_SAID, { key: resumeSaidFor, at }).catch(() => undefined)
+        $.ui.log(line)
+      }
     }
     // The seeded clock decides whether a restored or always window pings before the first turn: never when it is cold.
     await arm($, s)
     // token-saver (0.16.1): redraw now that the cache's state is known. Why: the band's Cache line read the state
     // from before this seeding, so an opened cold chat showed no "cold" until something else redrew the band.
     updateStatus($, s, await $.clock.now())
-    await trace($, 'resume.seeded', {
-      line: Boolean(line),
-      restored: s.restoredPingAt > 0,
-      status: statusOf(s, await $.clock.now()).cold,
-      inSaverBand: s.inSaverBand,
-    })
     return r
   })
 
