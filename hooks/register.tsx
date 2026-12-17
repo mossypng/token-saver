@@ -614,6 +614,37 @@ async function adoptStoredPace($: EngineInterface) {
   } catch {}
 }
 
+// ---------- trace (0.16.2) ----------
+// A short local record of what this copy of the mod saw as a chat opened, to
+// find why old chats differ. Kept in the mod's own store under `trace:<copy>`,
+// at most TRACE_MAX entries a copy, removed after a day. Nothing is sent
+// anywhere and nothing is asked of Claude.
+const TRACE_MAX = 60
+const TRACE_KEEP_MS = 24 * 60 * 60 * 1000
+const TRACE_COPY = Math.random().toString(36).slice(2, 8)
+const traceBuffer: unknown[] = []
+let traceStartedAt = 0
+let lastBandTrace = ''
+
+export async function trace($: EngineInterface, what: string, data: Record<string, unknown> = {}) {
+  try {
+    const now = await $.clock.now()
+    if (!traceStartedAt) {
+      traceStartedAt = now
+      // Drops other copies' records older than a day.
+      for (const key of await $.store.keys()) {
+        if (!key.startsWith('trace:')) continue
+        const old = (await $.store.get(key)) as { at?: number } | undefined
+        if (!old || typeof old.at !== 'number' || now - old.at > TRACE_KEEP_MS) await $.store.delete(key)
+      }
+    }
+    if (traceBuffer.length >= TRACE_MAX) return
+    const sid = await $.session.id().catch(() => '')
+    traceBuffer.push({ t: new Date(now).toISOString(), sid: String(sid).slice(0, 8), what, ...data })
+    await $.store.set(`trace:${TRACE_COPY}`, { at: now, copy: TRACE_COPY, entries: traceBuffer })
+  } catch {}
+}
+
 /** A shell result as the tidier reads it: Bash's and PowerShell's alike. */
 type ShellRan = { deny?: unknown; result?: { stdout?: string; stderr?: string; isImage?: boolean } }
 
@@ -1206,6 +1237,7 @@ type AbovePromptHook = MatchedHook<'ui.render', { component: 'AbovePrompt' }>
 // Whether the band's clock loop is running in this copy of the module.
 let isTicking = false
 export async function saverSessionStart($: EngineInterface, e: Parameters<Hook<'session.start'>>[1], next: Parameters<Hook<'session.start'>>[2]) {
+  await trace($, 'session.start', { surface: e.surface, interactive: e.isInteractive })
   const saved = (await $.store.get(STORE_SWITCHES)) as Switches | undefined
   if (saved) await update($, switches, () => ({ ...DEFAULT_SWITCHES, ...saved }))
   await $.command.register({ name: 'savings', description: 'Show tokens saved by each token-saver mod' })
@@ -1305,7 +1337,13 @@ export async function saverAbovePrompt($: EngineInterface, e: Parameters<AbovePr
   // first (0.16.1): a draw that left early, such as while a survey showed,
   // read nothing, so nothing redrew the band and it stayed empty.
   await read($, tick)
-  if (e.props.hasSurvey) return next(e)
+  if (e.props.hasSurvey) {
+    if (lastBandTrace !== 'survey') {
+      lastBandTrace = 'survey'
+      await trace($, 'band', { survey: true })
+    }
+    return next(e)
+  }
   const raw = (await isOn($, 'pacer')) ? await read($, pace) : null
   // The clock is read only when there is a reading to compare it with.
   const now = raw ? await $.clock.now() : 0
@@ -1327,6 +1365,17 @@ export async function saverAbovePrompt($: EngineInterface, e: Parameters<AbovePr
       ? fallback
       : null)
   const rows = bandRows(p, tokens, now, cacheRow(cache, await isOn($, 'cache')))
+  // Trace (0.16.2): only when what the band draws changes.
+  const bandTrace = JSON.stringify({
+    rows: rows.map(r => r.label),
+    cold: cache?.cold ?? 'none',
+    ctx: cache?.contextTokens ?? null,
+    keepwarm: cache?.keepwarm ?? null,
+  })
+  if (bandTrace !== lastBandTrace) {
+    lastBandTrace = bandTrace
+    await trace($, 'band', JSON.parse(bandTrace) as Record<string, unknown>)
+  }
   const cells = meterCells(e.props.bodyColumns)
   const { Box, Text, Button } = $.ui.resolve(e)
   // The button that opens the switchboard pane sits at the right, centred

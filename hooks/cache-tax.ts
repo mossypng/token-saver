@@ -5,7 +5,7 @@
 // state; and `contextTokens` in the status other code reads.
 import type { EngineInterface, On, PluginOptions } from 'claude-code'
 import { statusIcons } from './status-icons'
-import { saverAbovePrompt, saverPromptSubmit, saverSessionStart, saverTurnComplete, saverTurnStep } from './register'
+import { saverAbovePrompt, saverPromptSubmit, saverSessionStart, saverTurnComplete, saverTurnStep, trace } from './register'
 import type { CacheTaxStatus } from '../types'
 
 const TTL_MS = 60 * 60 * 1000
@@ -1178,6 +1178,7 @@ export const register = (on: On, options: PluginOptions) => {
       $.ui.log('the hook form (cache-tax@claude-code-hooks) is also installed, so a cold send is warned about or refused twice. Uninstall it, or /cache-tax guard warn here.')
     }
     updateStatus($, s, now)
+    await trace($, 'cache.start', { inSaverBand: s.inSaverBand, lastRequestAt: s.lastRequestAt > 0, ctx: s.ctx, resumedAt: s.resumedAt > 0 })
     return r
   })
 
@@ -1193,6 +1194,17 @@ export const register = (on: On, options: PluginOptions) => {
   // Resume fields seed the guard before any turn of the resumed session has run.
   on('classic.SessionStart', async ($, e, next) => {
     const r = await next(e)
+    // token-saver (0.16.2): trace what the resume event brought and the state it met.
+    await trace($, 'resume', {
+      source: e.source,
+      eventSid: String(e.session_id ?? '').slice(0, 8),
+      seatedSid: s.sid.slice(0, 8),
+      secs: (e as ResumeFields).seconds_since_last_response ?? null,
+      ctx: (e as ResumeFields).context_tokens ?? null,
+      expired: (e as ResumeFields).prompt_cache_likely_expired ?? null,
+      lastRequestAt: s.lastRequestAt > 0,
+      inSaverBand: s.inSaverBand,
+    })
     // A resumed or cleared conversation is not the one a ping in flight was sent for.
     outdate(s)
     // The conversation moved under this state without session.end reaching it: the payload names another id, or a
@@ -1206,7 +1218,10 @@ export const register = (on: On, options: PluginOptions) => {
     const last = s.lastRequestAt
     const idleGen = s.idleGen
     const observedAt = await $.clock.now()
-    if (s.sid !== sid || s.gen !== gen || s.lastRequestAt !== last || s.idleGen !== idleGen) return r
+    if (s.sid !== sid || s.gen !== gen || s.lastRequestAt !== last || s.idleGen !== idleGen) {
+      await trace($, 'resume.moved', { sidMoved: s.sid !== sid, genMoved: s.gen !== gen, requestMoved: s.lastRequestAt !== last })
+      return r
+    }
     const line = seedFromResume(s, e, observedAt)
     if (e.source === 'resume' && sid && s.build && typeof e.seconds_since_last_response === 'number') {
       // Seed the guard first. A slow optional read must never leave the first returning send unguarded.
@@ -1237,6 +1252,12 @@ export const register = (on: On, options: PluginOptions) => {
     // token-saver (0.16.1): redraw now that the cache's state is known. Why: the band's Cache line read the state
     // from before this seeding, so an opened cold chat showed no "cold" until something else redrew the band.
     updateStatus($, s, await $.clock.now())
+    await trace($, 'resume.seeded', {
+      line: Boolean(line),
+      restored: s.restoredPingAt > 0,
+      status: statusOf(s, await $.clock.now()).cold,
+      inSaverBand: s.inSaverBand,
+    })
     return r
   })
 

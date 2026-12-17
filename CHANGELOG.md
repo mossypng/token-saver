@@ -1,5 +1,9 @@
 # token-saver changelog
 
+## 0.16.2 (17/12/2026)
+A temporary trace, to find why old chats still differ after 0.16.1. Why: with 0.16.1 the usage figures matched in every chat, but the Cache line showed in some cold chats and not others, one chat showed no band, and the "resuming cold" line still came twice in some chats, though 0.16.1 stops a second line within one running copy of the mod. That points to two copies of the mod behind one chat, or the resume event arriving in a way the code does not expect; the code alone cannot say which.
+- New: each running copy of the mod keeps a short record in its own store (`trace:<copy>`): the session start, the resume event's fields and the state it met, whether it seeded the cache state or gave up, and each change in what the band draws (its rows, the cache state, a survey). At most 60 entries a copy; records older than a day are removed. It stays on this PC, sends nothing and asks nothing of Claude. To be removed once the cause is found.
+
 ## 0.16.1 (17/12/2026)
 Fixes for old chats looking different from each other after installing 0.16.0 (screenshots of 17/12/2026: one cold chat with all four lines, two with no Cache line, one with no band at all, a repeated "resuming cold" line, and different Week and 5-hour figures side by side).
 - Fix: an opened cold chat shows its Cache line straight away. Why: the cache guard learns the chat is cold from the resume event, after the band has first drawn, and did not ask for a redraw, so "cold" showed only once something else redrew the band.
