@@ -50,7 +50,7 @@ const FEATURES: Feature[] = [
     group: 'watch',
     name: 'Context watch',
     isBuilt: true,
-    note: 'Warns above the prompt once the conversation passes 250k tokens (150k when ahead of weekly pace). No AI calls.',
+    note: 'Warns above the prompt once the conversation passes 150k tokens (100k when ahead of weekly pace). No AI calls.',
   },
   {
     id: 'pacer',
@@ -62,9 +62,9 @@ const FEATURES: Feature[] = [
   {
     id: 'bash',
     group: 'save',
-    name: 'Bash output tidier',
+    name: 'Shell output tidier',
     isBuilt: true,
-    note: 'Strips colour codes, progress-bar redraws, npm notices and repeated lines from command output. Errors are never cut.',
+    note: 'Strips colour codes, progress-bar redraws, npm notices and repeated lines from Bash and PowerShell output. Errors are never cut.',
   },
   {
     id: 'cache',
@@ -87,16 +87,19 @@ const DEFAULT_SWITCHES: Switches = {
 }
 
 // The context watch's mark, in tokens, and the earlier mark used while the
-// week's usage is ahead of pace.
-export const CONTEXT_WARN_AT = 250_000
-export const CONTEXT_WARN_EARLY_AT = 150_000
+// week's usage is ahead of pace. 0.16.0: 150k and 100k, down from 250k and
+// 150k. Why: in the review of 17/12/2026, turns above 150k carried 65-81% of
+// usage and cost about 1.5 times a shorter turn; a mark at 100k would show on
+// 85% of turns and stop being noticed.
+export const CONTEXT_WARN_AT = 150_000
+export const CONTEXT_WARN_EARLY_AT = 100_000
 
 // The Context line's advice, the same at either mark (0.14.0).
 export const CONTEXT_ADVICE = 'a good time to write a handover and start fresh.'
 
 /**
  * The warning line for a conversation of `tokens`, or undefined below the
- * mark. Ahead of weekly pace, the mark is 150k instead of 250k.
+ * mark. Ahead of weekly pace, the mark is 100k instead of 150k.
  */
 export function contextWarning(tokens: number | undefined, isAhead = false): string | undefined {
   if (tokens === undefined || tokens < (isAhead ? CONTEXT_WARN_EARLY_AT : CONTEXT_WARN_AT)) return undefined
@@ -594,6 +597,26 @@ async function adoptStoredPace($: EngineInterface) {
   } catch {}
 }
 
+/** A shell result as the tidier reads it: Bash's and PowerShell's alike. */
+type ShellRan = { deny?: unknown; result?: { stdout?: string; stderr?: string; isImage?: boolean } }
+
+/**
+ * A Bash or PowerShell result with its output tidied, or as it came: when the
+ * call was refused, holds an image, the switch is off, or too little would go.
+ */
+async function tidiedShell<R extends ShellRan>($: EngineInterface, ran: R): Promise<R> {
+  if (ran.deny !== undefined || !ran.result || ran.result.isImage || !(await isOn($, 'bash'))) return ran
+  const res = ran.result
+  const stdout = tidy(res.stdout ?? '')
+  const stderr = tidy(res.stderr ?? '')
+  const saved = (res.stdout?.length ?? 0) + (res.stderr?.length ?? 0) - stdout.length - stderr.length
+  if (saved < TIDY_MIN_SAVED) return ran
+  try {
+    await record($, 'bash', estTokens(saved), true)
+  } catch {}
+  return { ...ran, result: { ...res, stdout, stderr } }
+}
+
 /** Keeps a reading for the next session; a failed write only means it starts blank. */
 async function rememberPace($: EngineInterface, p: Pace | null) {
   if (!p) return
@@ -607,13 +630,15 @@ async function rememberPace($: EngineInterface, p: Pace | null) {
 
 const empty = (): Tally => ({ count: 0, tokens: 0, estimated: 0 })
 
-const add = (all: Savings, id: string, tokens: number, isEstimate: boolean, tag?: string): Savings => {
+// `isUse` false (0.16.0): a correction to the tokens alone, such as taking a
+// saving back, which is not another use of the saver.
+const add = (all: Savings, id: string, tokens: number, isEstimate: boolean, tag?: string, isUse = true): Savings => {
   const was = all[id] ?? empty()
   const byModel = tag ? { ...(was.byModel ?? {}), [tag]: (was.byModel?.[tag] ?? 0) + 1 } : was.byModel
   return {
     ...all,
     [id]: {
-      count: was.count + 1,
+      count: was.count + (isUse ? 1 : 0),
       tokens: was.tokens + tokens,
       estimated: was.estimated + (isEstimate ? 1 : 0),
       ...(byModel ? { byModel } : {}),
@@ -621,10 +646,34 @@ const add = (all: Savings, id: string, tokens: number, isEstimate: boolean, tag?
   }
 }
 
-async function record($: EngineInterface, id: string, tokens: number, isEstimate: boolean, tag?: string) {
-  await update($, session, all => add(all ?? {}, id, tokens, isEstimate, tag))
+async function record($: EngineInterface, id: string, tokens: number, isEstimate: boolean, tag?: string, isUse = true) {
+  await update($, session, all => add(all ?? {}, id, tokens, isEstimate, tag, isUse))
   const totals = ((await $.store.get(STORE_TOTALS)) ?? {}) as Savings
-  await $.store.set(STORE_TOTALS, add(totals, id, tokens, isEstimate, tag))
+  await $.store.set(STORE_TOTALS, add(totals, id, tokens, isEstimate, tag, isUse))
+}
+
+// The input router's credits still open (0.16.0), in tokens, by file (its path
+// key) or connector call (`call:` and its key): what the notes spared Claude.
+// When Claude reads the full text after all, the credit is taken back. Kept in
+// the module: after a reload, an earlier credit simply stays.
+const credited = new Map<string, number>()
+
+/** Takes back the credit for `key`, at most `cap` tokens (what the full read cost). */
+async function takeBack($: EngineInterface, key: string, cap: number) {
+  const was = credited.get(key)
+  credited.delete(key)
+  if (!was) return
+  try {
+    await record($, 'input', -Math.min(was, cap), true, undefined, false)
+  } catch {}
+}
+
+/** Records a Haiku call whose notes went unused: its cost, as a negative saving. */
+async function recordCost($: EngineInterface, cost: number) {
+  if (cost <= 0) return
+  try {
+    await record($, 'input', -cost, true, undefined, false)
+  } catch {}
 }
 
 /** A switch's setting, falling back to its default when never set. */
@@ -852,6 +901,10 @@ const QUESTION =
 
 const THANKS = /^\s*(thanks|thank\s+you|cheers|ta|great|perfect|nice)\b[\s!.]*$/i
 
+// 0.16.0: a question about an act that is hard to undo ("Is this safe to
+// push?") gets its full effort, as does one with any of the selector's risky words.
+const RISKY_ACT = /\b(merg\w*|push\w*|commit\w*|publish\w*|releas\w*|ship\w*|overwrit\w*|safe\w*|risk\w*|revert\w*|rollback)\b/i
+
 /**
  * The effort a prompt needs, by plain rules, or undefined to leave it alone.
  * It only ever suggests lowering: unsure means undefined.
@@ -861,6 +914,7 @@ export function effortFor(text: string, hasAttachments = false): { level: 'low' 
   if (!t || t.startsWith('/') || hasAttachments) return undefined
   if (THANKS.test(t)) return { level: 'low', reason: 'a thank-you' }
   if (CARRY_ON.test(t) || WORK.test(t)) return undefined
+  if (RISKY_ACT.test(t) || RISKY.test(withoutPaths(t))) return undefined
   if (t.length > 300 || t.split(/\n/).length > 3) return undefined
   if (QUESTION.test(t) && t.endsWith('?')) return { level: 'low', reason: 'a simple question' }
   if (/^\s*(explain|describe|define|what('s| is| does))\b/i.test(t) && t.length <= 200) {
@@ -912,8 +966,20 @@ export function isRoutableTool(tool: string): boolean {
 const CODE_FILE =
   /\.(ts|tsx|js|jsx|mjs|cjs|mts|cts|py|rb|go|rs|java|kt|cs|cpp|cc|c|h|hpp|swift|php|sh|ps1|bat|sql|json|jsonc|ya?ml|toml|ini|env|xml|html?|css|scss|vue|svelte|lock|gitignore|dockerfile|md|markdown|txt)$/i
 
-/** Whether a Read of this path may be condensed (documents, logs, data). */
-export const isRoutableFile = (path: string) => !CODE_FILE.test(path.trim())
+// 0.16.0: spreadsheets and bank exports hold exact figures, and so does any
+// file whose name speaks of money. These are never condensed: a summary of
+// a statement would lose the very numbers Claude was asked about. Before this,
+// only connector tools were held to "never money", not files.
+const FIGURES_FILE = /\.(csv|tsv|xlsx?|xlsm|ods|numbers|ofx|qfx|qif|qbo)$/i
+const MONEY_NAME =
+  /(account|balance|bank|budget|statement|transaction|ledger|invoice|receipt|payment|payslip|payroll|salary|tax|super(annuation)?|portfolio|wealth|financ|expense|spend|price|trade)/i
+
+/** Whether a Read of this path may be condensed (documents and logs; never code, notes or figures). */
+export function isRoutableFile(path: string): boolean {
+  const p = path.trim()
+  const name = p.split(/[\\/]/).pop() ?? p
+  return !CODE_FILE.test(p) && !FIGURES_FILE.test(p) && !MONEY_NAME.test(name)
+}
 
 export const estTokens = (chars: number) => Math.round(chars / 4)
 
@@ -957,17 +1023,46 @@ const ROUTER_SYSTEM = [
   'Also contains: one short line per other section, so the assistant knows what it could ask for in full.',
 ].join('\n')
 
-/** Asks Haiku for notes; undefined when it gave none. */
-async function condense($: EngineInterface, raw: string, source: string, task: string): Promise<string | undefined> {
+/**
+ * What a Haiku token costs against the session's own model, roughly (0.16.0):
+ * about a fifth. An estimate from relative prices; the plan's own weighting is
+ * not published.
+ */
+export const HAIKU_SHARE = 0.2
+
+/**
+ * The Haiku call's cost in tokens of the session's model: its input, plus its
+ * output at five times the input rate, then scaled by HAIKU_SHARE. Without a
+ * usage report, the text sent stands in for the input.
+ */
+export function haikuCost(usage: { input_tokens?: number; output_tokens?: number } | undefined, sentChars: number): number {
+  const input = usage?.input_tokens ?? estTokens(sentChars)
+  const output = usage?.output_tokens ?? 0
+  return Math.round((input + 5 * output) * HAIKU_SHARE)
+}
+
+/**
+ * Haiku's notes on `raw` (undefined when it gave none) and what asking cost,
+ * or undefined when the call was not answered (nothing was spent).
+ */
+async function condense(
+  $: EngineInterface,
+  raw: string,
+  source: string,
+  task: string,
+): Promise<{ notes?: string; cost: number } | undefined> {
   const body = raw.length > HAIKU_MAX_CHARS ? raw.slice(0, HAIKU_MAX_CHARS) + '\n[...cut for length...]' : raw
+  const prompt = `The assistant's current task (the user's latest message):\n${task || '(not known)'}\n\nSource: ${source}\n\n<content>\n${body}\n</content>`
   const r = await $.model.complete({
     model: 'haiku',
     effort: 'low',
     maxTokens: 1500,
     system: ROUTER_SYSTEM,
-    prompt: `The assistant's current task (the user's latest message):\n${task || '(not known)'}\n\nSource: ${source}\n\n<content>\n${body}\n</content>`,
+    prompt,
   })
-  return r.isAnswered && r.text.trim() ? r.text.trim() : undefined
+  if (!r.isAnswered) return undefined
+  const cost = haikuCost(r.usage, prompt.length + ROUTER_SYSTEM.length)
+  return { notes: r.text.trim() || undefined, cost }
 }
 
 export function readHeader(path: string, rawChars: number, totalLines: number): string {
@@ -1438,19 +1533,13 @@ export const register: Register = (on, options) => {
 
   // ---- Bash output tidier ----
 
-  on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
-    const ran = await next(e)
-    if (ran.deny !== undefined || !ran.result || ran.result.isImage || !(await isOn($, 'bash'))) return ran
-    const res = ran.result
-    const stdout = tidy(res.stdout ?? '')
-    const stderr = tidy(res.stderr ?? '')
-    const saved = (res.stdout?.length ?? 0) + (res.stderr?.length ?? 0) - stdout.length - stderr.length
-    if (saved < TIDY_MIN_SAVED) return ran
-    try {
-      await record($, 'bash', estTokens(saved), true)
-    } catch {}
-    return { ...ran, result: { ...res, stdout, stderr } }
-  }).catch(($, e, next) => next(e))
+  on('tool.call', { tool: 'Bash' }, async ($, e, next) => tidiedShell($, await next(e))).catch(($, e, next) => next(e))
+
+  // 0.16.0: PowerShell too, the main shell on Windows. Its result has the same
+  // stdout and stderr, and is tidied by the same rules.
+  on('tool.call', { tool: 'PowerShell' }, async ($, e, next) => tidiedShell($, await next(e))).catch(($, e, next) =>
+    next(e),
+  )
 
   // ---- input router ----
 
@@ -1468,18 +1557,29 @@ export const register: Register = (on, options) => {
     // Exact text seen: a line-range read, a small file, or a repeat whole read.
     const seenBefore = (await read($, routed)).notesOnly.includes(key)
     if (isRanged || raw.length <= ROUTE_OVER_CHARS || seenBefore) {
-      if (seenBefore) await drop()
+      if (seenBefore) {
+        await drop()
+        // 0.16.0: Claude now pays for the text it was spared: the saving goes back.
+        await takeBack($, key, estTokens(raw.length))
+      }
       return ran
     }
 
-    const notes = await condense($, raw, `file ${e.file_path}`, lastTask)
-    if (!notes) return ran
-    const content = readHeader(e.file_path, raw.length, res.file.totalLines) + notes
-    if (content.length >= raw.length) return ran
+    const asked = await condense($, raw, `file ${e.file_path}`, lastTask)
+    if (!asked) return ran
+    const content = asked.notes ? readHeader(e.file_path, raw.length, res.file.totalLines) + asked.notes : undefined
+    if (!content || content.length >= raw.length) {
+      // Notes that could not be used still cost the call (0.16.0).
+      await recordCost($, asked.cost)
+      return ran
+    }
 
     await update($, routed, r => ({ ...r, notesOnly: [...r.notesOnly.filter(k => k !== key), key].slice(-500) }))
+    const spared = estTokens(raw.length - content.length)
+    credited.set(key, spared)
     try {
-      await record($, 'input', estTokens(raw.length - content.length), true)
+      // 0.16.0: what the notes spared, less what asking Haiku cost.
+      await record($, 'input', spared - asked.cost, true)
     } catch {}
     return {
       result: { ...res, file: { ...res.file, content, numLines: content.split('\n').length, startLine: 1 } },
@@ -1541,17 +1641,24 @@ export const register: Register = (on, options) => {
     // The same call again: the full result, as the notes promised.
     if ((await read($, routed)).condensedCalls.includes(key)) {
       await update($, routed, r => ({ ...r, condensedCalls: r.condensedCalls.filter(k => k !== key) }))
+      // 0.16.0: the full result is paid for after all: the saving goes back.
+      await takeBack($, `call:${key}`, estTokens(m.text.length))
       return ran
     }
 
-    const notes = await condense($, m.text, `${e.tool} result`, lastTask)
-    if (!notes) return ran
-    const text = mcpHeader(e.tool, m.text.length) + notes
-    if (text.length >= m.text.length) return ran
+    const asked = await condense($, m.text, `${e.tool} result`, lastTask)
+    if (!asked) return ran
+    const text = asked.notes ? mcpHeader(e.tool, m.text.length) + asked.notes : undefined
+    if (!text || text.length >= m.text.length) {
+      await recordCost($, asked.cost)
+      return ran
+    }
 
     await update($, routed, r => ({ ...r, condensedCalls: [...r.condensedCalls, key].slice(-200) }))
+    const spared = estTokens(m.text.length - text.length)
+    credited.set(`call:${key}`, spared)
     try {
-      await record($, 'input', estTokens(m.text.length - text.length), true)
+      await record($, 'input', spared - asked.cost, true)
     } catch {}
     return { result: m.wrap(text) as typeof ran.result }
   }).catch(($, e, next) => next(e))

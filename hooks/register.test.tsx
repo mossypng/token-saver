@@ -39,12 +39,15 @@ import {
   cacheRow,
   CACHE_COLD_FROM,
   storedPace,
+  haikuCost,
+  HAIKU_SHARE,
 } from './register'
 import type { CacheTaxStatus } from '../types'
 
-test('the context watch warns from 250k tokens', async () => {
+test('the context watch warns from 150k tokens', async () => {
   expect(contextWarning(undefined)).toBe(undefined)
-  expect(contextWarning(249_999)).toBe(undefined)
+  expect(contextWarning(149_999)).toBe(undefined)
+  expect(contextWarning(150_000)?.startsWith('Context is 150k tokens')).toBe(true)
   expect(contextWarning(250_000)).toBe(
     'Context is 250k tokens: a good time to write a handover and start fresh.',
   )
@@ -150,14 +153,14 @@ test('with only the Context line, the gear button sits beside it, with no row of
   expect(r.buttonAfterContext).toBe(true)
 })
 
-test('past 250k the band shows the warning, with no model call', async ($, on) => {
+test('past 150k the band shows the warning, with no model call', async ($, on) => {
   const r = await bandAfterTurn($, on, 260_000)
   expect(r.warn).toBe('Context 260k tokens · a good time to write a handover and start fresh.')
   expect(r.usageCalls).toBe(1)
   expect(r.modelCalls).toBe(0)
 })
 
-test('below 250k the band shows nothing', async ($, on) => {
+test('below 150k the band shows nothing', async ($, on) => {
   const r = await bandAfterTurn($, on, 120_000)
   expect(r.warn).toBe(undefined)
   expect(r.modelCalls).toBe(0)
@@ -188,14 +191,22 @@ function routerEngine(on: Parameters<Parameters<typeof test>[1]>[1], calls: { mo
   })
 }
 
-test('the router condenses only documents, logs and data', async () => {
+test('the router condenses only documents and logs, never figures', async () => {
   expect(isRoutableFile('C:\\logs\\server.log')).toBe(true)
+  expect(isRoutableFile('C:\\docs\\meeting-notes.pdf')).toBe(true)
   // Notes are usually read to be edited (CLAUDE.md, CHANGELOG.md): never condensed.
   expect(isRoutableFile('C:\\notes\\minutes.md')).toBe(false)
   expect(isRoutableFile('todo.TXT')).toBe(false)
-  expect(isRoutableFile('export.csv')).toBe(true)
   expect(isRoutableFile('src/app.ts')).toBe(false)
   expect(isRoutableFile('settings.json')).toBe(false)
+  // 0.16.0: spreadsheets, bank exports and money-named files keep every figure.
+  expect(isRoutableFile('export.csv')).toBe(false)
+  expect(isRoutableFile('C:\\data\\Holdings.XLSX')).toBe(false)
+  expect(isRoutableFile('bank-2026-11.ofx')).toBe(false)
+  expect(isRoutableFile('C:\\docs\\Statement-Nov.pdf')).toBe(false)
+  expect(isRoutableFile('C:\\logs\\budget-import.log')).toBe(false)
+  // Only the file's own name is read for money words, not its folders.
+  expect(isRoutableFile('C:\\finance-app\\logs\\server.log')).toBe(true)
   expect(callKey({ tool: 'mcp__x__y', tool_use_id: '1', b: 2, a: 1 })).toBe(callKey({ tool: 'mcp__x__y', a: 1, b: 2 }))
   expect(mcpText({ content: [{ type: 'text', text: 'a' }, { type: 'image', data: 'x' }] })).toBe(undefined)
   expect(mcpText({ content: [{ type: 'text', text: 'a' }, { type: 'text', text: 'b' }] })?.text).toBe('a\nb')
@@ -206,19 +217,19 @@ test('a big document is condensed, edits wait for an exact read', async ($, on) 
   routerEngine(on, calls)
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
 
-  const first = (await $.tool.call({ tool: 'Read', file_path: 'C:\\notes\\budget.log' })) as { result?: { file: { content: string } } }
+  const first = (await $.tool.call({ tool: 'Read', file_path: 'C:\\notes\\project-notes.log' })) as { result?: { file: { content: string } } }
   expect(calls.model).toBe(1)
   expect(first.result?.file.content.startsWith('[token-saver: condensed notes')).toBe(true)
 
-  const blocked = await $.tool.call({ tool: 'Edit', file_path: 'c:/notes/budget.log', old_string: 'a', new_string: 'b' })
+  const blocked = await $.tool.call({ tool: 'Edit', file_path: 'c:/notes/project-notes.log', old_string: 'a', new_string: 'b' })
   expect(typeof blocked.deny).toBe('string')
   expect(calls.edits).toBe(0)
 
-  const exact = (await $.tool.call({ tool: 'Read', file_path: 'C:\\notes\\budget.log', offset: 1, limit: 2000 })) as {
+  const exact = (await $.tool.call({ tool: 'Read', file_path: 'C:\\notes\\project-notes.log', offset: 1, limit: 2000 })) as {
     result?: { file: { content: string } }
   }
   expect(exact.result?.file.content).toBe(BIG)
-  await $.tool.call({ tool: 'Edit', file_path: 'C:\\notes\\budget.log', old_string: 'a', new_string: 'b' })
+  await $.tool.call({ tool: 'Edit', file_path: 'C:\\notes\\project-notes.log', old_string: 'a', new_string: 'b' })
   expect(calls.edits).toBe(1)
 })
 
@@ -531,11 +542,11 @@ const H = 3600_000
 const NOW = Date.parse('2026-12-12T00:00:00Z')
 const iso = (ms: number) => new Date(ms).toISOString()
 
-test('the context mark drops to 150k only when the week is ahead of pace', async () => {
-  expect(contextWarning(160_000)).toBe(undefined)
+test('the context mark drops to 100k only when the week is ahead of pace', async () => {
+  expect(contextWarning(120_000)).toBe(undefined)
   // One wording at either mark (0.14.0).
-  expect(contextWarning(160_000, true)).toBe('Context is 160k tokens: a good time to write a handover and start fresh.')
-  expect(contextWarning(149_999, true)).toBe(undefined)
+  expect(contextWarning(120_000, true)).toBe('Context is 120k tokens: a good time to write a handover and start fresh.')
+  expect(contextWarning(99_999, true)).toBe(undefined)
   expect(contextWarning(260_000, true)).toBe(
     'Context is 260k tokens: a good time to write a handover and start fresh.',
   )
@@ -570,7 +581,7 @@ test('the pacer stays quiet on pace, and speaks for a nearly spent 5-hour window
 
 test('the band shows the pacer and the early context warning together', async ($, on) => {
   const now = Date.now()
-  const r = await bandAfterTurn($, on, 180_000, [
+  const r = await bandAfterTurn($, on, 120_000, [
     { kind: 'seven_day', percentUsed: 80, resetsAt: new Date(now + 84 * H).toISOString() },
     { kind: 'five_hour', percentUsed: 10, resetsAt: new Date(now + 4 * H).toISOString() },
   ])
@@ -578,15 +589,15 @@ test('the band shows the pacer and the early context warning together', async ($
   expect(r.usage?.startsWith('Week 80% 50% of week gone 3d 12h · ')).toBe(true)
   expect(r.fiveHour?.startsWith('5-hour 10% 4h')).toBe(true)
   expect(r.warn).toBe(
-    'Context 180k tokens · a good time to write a handover and start fresh.',
+    'Context 120k tokens · a good time to write a handover and start fresh.',
   )
   expect(r.usageCalls).toBe(1)
   expect(r.modelCalls).toBe(0)
 })
 
-test('on pace, 180k shows no warning, but the Week line still shows, in grey, with the gear', async ($, on) => {
+test('on pace, 120k shows no warning, but the Week line still shows, in grey, with the gear', async ($, on) => {
   const now = Date.now()
-  const r = await bandAfterTurn($, on, 180_000, [
+  const r = await bandAfterTurn($, on, 120_000, [
     { kind: 'seven_day', percentUsed: 20, resetsAt: new Date(now + 84 * H).toISOString() },
   ])
   expect(r.usage?.startsWith('Week 20% 50% of week gone 3d 12h · ')).toBe(true)
@@ -626,6 +637,18 @@ test('noisy Bash output is tidied; small or clean output is left exactly', async
   out = 'hello\x1b[0m'
   const small = (await $.tool.call({ tool: 'Bash', command: 'echo hi' } as never)) as { result?: { stdout: string } }
   expect(small.result?.stdout).toBe('hello\x1b[0m')
+})
+
+test('PowerShell output is tidied by the same rules (0.16.0)', async ($, on) => {
+  const noisy = Array.from({ length: 120 }, () => '\x1b[32mDownloading package...\x1b[0m').join('\n') + '\nError: access denied'
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('tool.call', () => ({ result: { stdout: noisy, stderr: '', interrupted: false } }) as never)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const r = (await $.tool.call({ tool: 'PowerShell', command: 'npm install' } as never)) as { result?: { stdout: string } }
+  expect(r.result?.stdout).toBe(
+    'Downloading package...\n[token-saver: the line above repeated 119 more times]\nError: access denied',
+  )
 })
 
 // ---------- 0.9.1: half-height bar meters, no pace line ----------
@@ -671,7 +694,7 @@ test('the band puts warning colour only on what needs attention', async () => {
   const hot = bandRows({ fiveHour: { pct: 80, resetsAt: iso(NOW + 25 * 60_000) } }, null, NOW)
   expect(hot[0].bar).toEqual({ pct: 80, fill: 'warn', over: 'warn' })
   // On pace and a small context: the Week line still shows, with no yellow anywhere.
-  const calm = bandRows({ week: { pct: 40, resetsAt: iso(NOW + 92.4 * H) } }, 100_000, NOW)
+  const calm = bandRows({ week: { pct: 40, resetsAt: iso(NOW + 92.4 * H) } }, 80_000, NOW)
   expect(calm.map(r => r.label)).toEqual(['Week'])
   expect(calm[0].bar).toEqual({ pct: 40, fill: 'plain', over: 'plain' })
   expect(calm.flatMap(all).filter(x => x.tone === 'warn')).toEqual([])
@@ -804,7 +827,7 @@ test('the savings table has a row per saver used, and a token total', async () =
   }
   expect(savingsTable(mine, all)).toEqual([
     { name: 'Effort optimiser', session: '–', all: '2 replies' },
-    { name: 'Bash output tidier', session: '394 tokens', all: '1,200 tokens' },
+    { name: 'Shell output tidier', session: '394 tokens', all: '1,200 tokens' },
     { name: 'Total', session: '~394 tokens', all: '~1,200 tokens' },
   ])
   expect(savingsTable({}, {})).toEqual([])
@@ -1024,4 +1047,43 @@ test('showing and running the band asks Claude nothing: no model call, no fork, 
   const ui = await $.ui.mount({ plugin: 'token-saver', component: 'AbovePrompt', surface: 'desktop', props: { hasSurvey: false, bodyColumns: 100 } } as never)
   await ui.unmount()
   expect(calls).toEqual({ model: 0, fork: 0, breakdown: 0 })
+})
+
+// ---------- 0.16.0: review fixes ----------
+
+test('a question about pushing, merging or safety keeps its full effort', async () => {
+  for (const t of ['Is this safe to push?', 'Should I merge the branch?', 'Can I commit now?', 'Is the bank export correct?', 'Is it risky to revert?']) {
+    expect(effortFor(t)).toBe(undefined)
+  }
+  // Plain questions still go low.
+  expect(effortFor('What time zone is Perth in?')?.level).toBe('low')
+})
+
+test('a Haiku call is costed at about a fifth of the session model, output at five times input', async () => {
+  expect(HAIKU_SHARE).toBe(0.2)
+  expect(haikuCost({ input_tokens: 10_000, output_tokens: 1_000 }, 0)).toBe(3_000)
+  // No usage report: the text sent stands in for the input (4 characters a token).
+  expect(haikuCost(undefined, 40_000)).toBe(2_000)
+  expect(haikuCost({}, 40_000)).toBe(2_000)
+})
+
+test('the router counts what Haiku cost, and takes a saving back when the full text is read after all', async ($, on) => {
+  const calls = { model: 0, edits: 0 }
+  const stored = cacheGuardEngine(on)
+  routerEngine(on, calls)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  // The all-sessions totals the mod keeps in its store.
+  const savings = async () => (stored.get('totals-2') as Record<string, { count: number; tokens: number }> | undefined)?.input
+  await $.tool.call({ tool: 'Read', file_path: 'C:\\notes\\project-notes.log' })
+  const first = await savings()
+  expect(first?.count).toBe(1)
+  // Saved: the raw text less the notes; Haiku's cost (from the text sent, no usage report here) comes off.
+  const raw = Math.round(BIG.length / 4)
+  expect(first!.tokens).toBeLessThan(raw - Math.round((BIG.length * HAIKU_SHARE) / 4) + 1)
+  expect(first!.tokens).toBeGreaterThan(0)
+  // The whole file again: the full text comes back, and so does the credit.
+  await $.tool.call({ tool: 'Read', file_path: 'C:\\notes\\project-notes.log' })
+  const after = await savings()
+  expect(after?.count).toBe(1)
+  expect(after!.tokens).toBeLessThan(0)
 })
